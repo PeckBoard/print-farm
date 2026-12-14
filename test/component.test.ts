@@ -75,34 +75,52 @@ describe("component entry", () => {
     expect(JSON.parse(v.payload.body).error).toMatch(/does not exist\. Create it once/);
   });
 
-  const webcamHost = (programs?: string[], settings: Record<string, unknown> = {}) =>
+  const webcamHost = (programs?: string[], settings: Record<string, unknown> = {}, grantNetwork?: ((full: Record<string, any>) => Record<string, any>) | null) =>
     installRealHost({
       home: HOME,
       programs,
       settings,
+      grantNetwork,
       http: (req) =>
         req.url.includes("/server/webcams/list")
           ? { status: 200, body: JSON.stringify({ result: { webcams: [{ name: "c", enabled: true, snapshot_url: "http://127.0.0.1:9/snap" }] } }) }
           : { status: 404, body: "{}" },
     });
-
-  it("a program the grant does not name is refused (curl dropped)", () => {
-    webcamHost(["orca-slicer"], { printer_addresses: ["http://127.0.0.1:9"] });
+  const cameraOf = (): any => {
     invalidateStorageDir();
     authed("POST", "printers", { name: "M", type: "moonraker", host: "127.0.0.1", port: 9 });
     const id = JSON.parse(authed("GET", "printers").payload.body).printers[0].id;
-    const v = invoke("camera_capture", { printer: id });
+    return invoke("camera_capture", { printer: id });
+  };
+
+  it("a program the grant does not name is refused (curl dropped)", () => {
+    const h = webcamHost(["orca-slicer"], { printer_addresses: ["http://127.0.0.1:9"] });
+    const v = cameraOf();
     expect(v.verdict).toBe("allow");
-    expect(JSON.stringify(v.payload)).toMatch(/program 'curl' is not granted/);
+    expect(JSON.stringify(v.payload)).toMatch(/does not let curl reach the network/);
+    expect(h.calls.some((c) => c.fn === "exec" && c.input.command === "curl")).toBe(false);
   });
 
   it("a camera outside the printer addresses is refused before curl runs", () => {
     const h = webcamHost(undefined, { printer_addresses: ["http://192.168.1.50:7125"] });
-    invalidateStorageDir();
-    authed("POST", "printers", { name: "M", type: "moonraker", host: "127.0.0.1", port: 9 });
-    const id = JSON.parse(authed("GET", "printers").payload.body).printers[0].id;
-    const v = invoke("camera_capture", { printer: id });
+    const v = cameraOf();
     expect(JSON.stringify(v.payload)).toMatch(/http:\/\/127\.0\.0\.1:9 is not one of Print Farm's printer addresses/);
+    expect(h.calls.some((c) => c.fn === "exec" && c.input.command === "curl")).toBe(false);
+  });
+
+  it("a listed address the operator left out of the grant is refused before curl runs", () => {
+    // The setting still lists the camera's address; the grant does not
+    // (printer addresses unticked at consent).
+    const h = webcamHost(undefined, { printer_addresses: ["http://127.0.0.1:9"] }, (full) => ({ ...full, origins: [] }));
+    const v = cameraOf();
+    expect(JSON.stringify(v.payload)).toMatch(/http:\/\/127\.0\.0\.1:9 is listed in Printer addresses but not in Print Farm's grant/);
+    expect(h.calls.some((c) => c.fn === "exec" && c.input.command === "curl")).toBe(false);
+  });
+
+  it("a Peckboard that cannot report the grant runs no curl (fails closed)", () => {
+    const h = webcamHost(undefined, { printer_addresses: ["http://127.0.0.1:9"] }, null);
+    const v = cameraOf();
+    expect(JSON.stringify(v.payload)).toMatch(/cannot read Print Farm's network grant/);
     expect(h.calls.some((c) => c.fn === "exec" && c.input.command === "curl")).toBe(false);
   });
 

@@ -37,17 +37,17 @@ offline with the address to add.
 
 ## Capabilities
 
-| Capability            | Why                                                                                                                                                                                                                                                                                                                              |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `http`                | Printer and print-bridge JSON APIs: the origins listed in setting `printer_addresses` (`origin_list_settings`), the origin in setting `bridge_url`, and `127.0.0.1:7781` (print-bridge's default, used while `bridge_url` is unset); `lan` / `loopback` so listed printers on the LAN and the local bridge are reachable. No `*` |
-| `exec`                | Programs by name only: `curl` (binary / multipart / self-signed TLS printer requests), `orca-slicer`, `unzip`, `grep`, `head`, `tail`, `dd`, `rm`, `cp`, `mv` (file work the path functions lack; `unzip` + `dd` also build the geometry-only copy of a project 3MF), `sleep` (PrusaLink start polling). No interpreter          |
-| `exec-network`        | `curl` talks to printers, and only `curl` (`exec.network_programs`): `orca-slicer`, `unzip` and the other programs run with the network closed. The plugin also checks every curl target against the printer addresses first and refuses any other (curl is never started)                                                       |
-| `exec-real-home`      | App Manager's `orca-slicer` wrapper (older installs) runs `$HOME/.local/share/orca-slicer/AppRun`; with this `HOME` is the real home, while programs still read only the granted paths                                                                                                                                           |
-| `paths`               | Storage `~/.local/share/peckboard-print-farm` (read-write), `~/.config/print-bridge` (token, read), OrcaSlicer's profile and user-preset directories                                                                                                                                                                             |
-| `store`               | Printer registry, file + job metadata, profile index cache, leases                                                                                                                                                                                                                                                               |
-| `settings`, `secrets` | The settings below; `bridge_token` is secret                                                                                                                                                                                                                                                                                     |
-| `questions`           | Human confirmation before an agent-requested print starts                                                                                                                                                                                                                                                                        |
-| `user-authority`      | The authenticated page API                                                                                                                                                                                                                                                                                                       |
+| Capability            | Why                                                                                                                                                                                                                                                                                                                                           |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `http`                | Printer and print-bridge JSON APIs: the origins listed in setting `printer_addresses` (`origin_list_settings`), the origin in setting `bridge_url`, and `127.0.0.1:7781` (print-bridge's default, used while `bridge_url` is unset); `lan` / `loopback` so listed printers on the LAN and the local bridge are reachable. No `*`              |
+| `exec`                | Programs by name only: `curl` (binary / multipart / self-signed TLS printer requests), `orca-slicer`, `unzip`, `grep`, `head`, `tail`, `dd`, `rm`, `cp`, `mv` (file work the path functions lack; `unzip` + `dd` also build the geometry-only copy of a project 3MF), `sleep` (PrusaLink start polling). No interpreter                       |
+| `exec-network`        | `curl` talks to printers, and only `curl` (`exec.network_programs`): `orca-slicer`, `unzip` and the other programs run with the network closed. The plugin also checks every curl target against its own grant (`granted_network`: the granted printer addresses, `bridge_url` and hosts) first and refuses any other (curl is never started) |
+| `exec-real-home`      | App Manager's `orca-slicer` wrapper (older installs) runs `$HOME/.local/share/orca-slicer/AppRun`; with this `HOME` is the real home, while programs still read only the granted paths                                                                                                                                                        |
+| `paths`               | Storage `~/.local/share/peckboard-print-farm` (read-write), `~/.config/print-bridge` (token, read), OrcaSlicer's profile and user-preset directories                                                                                                                                                                                          |
+| `store`               | Printer registry, file + job metadata, profile index cache, leases                                                                                                                                                                                                                                                                            |
+| `settings`, `secrets` | The settings below; `bridge_token` is secret                                                                                                                                                                                                                                                                                                  |
+| `questions`           | Human confirmation before an agent-requested print starts                                                                                                                                                                                                                                                                                     |
+| `user-authority`      | The authenticated page API                                                                                                                                                                                                                                                                                                                    |
 
 Hook `schedule.fire` (schedule `slice-jobs`, every 5 s) runs queued slices.
 
@@ -396,10 +396,19 @@ camera captures, and active errors. Full shapes: `CONTROL_CONTRACT.md`.
 ## Known Limits and Caveats
 
 - **curl targets and credentials**: curl-path requests (multipart/file
-  uploads, binary snapshots, self-signed TLS) go only to a granted origin (the
-  URL is rebuilt from the printer address it matched). The API key / bearer
-  token / Digest password and any text body travel in an in-memory config
-  file (`curl -K`, mode 0600 in the call's private temp dir), never in argv.
+  uploads, binary snapshots, self-signed TLS) go only to an origin in Print
+  Farm's own grant, read from Peckboard (`granted_network`) before every curl
+  run: the granted printer addresses, the granted `bridge_url` and the
+  granted host `127.0.0.1:7781` (the URL is rebuilt from the origin it
+  matched). A printer address still listed in the setting but left out of the
+  grant at consent is refused ("listed in Printer addresses but not in Print
+  Farm's grant"), as are loopback / LAN IP addresses when the grant leaves
+  those out, and every request when curl has no network grant; a Peckboard
+  that cannot report the grant runs no curl. A host name is classed
+  (loopback / LAN) only by Peckboard's resolver for brokered HTTP; curl
+  resolves it itself. The API key / bearer token / Digest password and any
+  text body travel in an in-memory config file (`curl -K`, mode 0600 in the
+  call's private temp dir), never in argv.
 - No wall clock in the wasm runtime → records carry sequence ids, not
   timestamps.
 - Large files cost several exec round-trips (≤96 KiB base64 per argv piece,

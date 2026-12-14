@@ -28,6 +28,10 @@ export interface RealHostOptions {
   http?: (req: { url: string; method?: string; headers?: Record<string, string>; body?: string }) => { status: number; headers?: Record<string, string>; body?: string };
   /// Settings the grant does not cover (secret not granted).
   deniedSettings?: string[];
+  /// Narrows the `granted_network` reply (default: the manifest's full
+  /// network grant with the current setting values), as an operator's
+  /// narrower consent would; `null`: the host has no such function.
+  grantNetwork?: ((full: Record<string, any>) => Record<string, any>) | null;
 }
 
 export interface RealHost {
@@ -204,6 +208,38 @@ export function installRealHost(o: RealHostOptions): RealHost {
       return JSON.stringify(state.answers.get(v.token) ?? { status: "pending" });
     },
     caller_scope: () => JSON.stringify({ folder_id: null, project_id: null, session_id: null, authority: true }),
+    // Peckboard answers from the grant and the current setting values (the
+    // same values the guard checks `http_request` against).
+    granted_network: () => {
+      if (o.grantNetwork === null) throw "scope#granted-network is not available on this host";
+      const net = (manifest as any).network ?? {};
+      const values: unknown[] = [];
+      for (const k of net.origin_settings ?? []) values.push(state.settings[k]);
+      for (const k of net.origin_list_settings ?? []) {
+        const v = state.settings[k];
+        if (Array.isArray(v)) values.push(...v.map((e) => (e && typeof e === "object" ? (e as any).value : e)));
+      }
+      const origins: string[] = [];
+      for (const v of values) {
+        if (typeof v !== "string") continue;
+        const m = /^(https?):\/\/(\[[^\]]+\]|[^/:?#]+)(?::(\d+))?/i.exec(v.trim());
+        if (!m) continue;
+        const s = `${m[1].toLowerCase()}://${m[2].toLowerCase()}:${m[3] ?? (m[1].toLowerCase() === "https" ? 443 : 80)}`;
+        if (!origins.includes(s)) origins.push(s);
+      }
+      const netPrograms: string[] = (manifest as any).exec?.network_programs ?? [];
+      const full = {
+        http: true,
+        hosts: net.hosts ?? [],
+        origins,
+        loopback: !!net.loopback,
+        lan: !!net.lan,
+        exec_network: true,
+        network_programs: [...programs].filter((p) => netPrograms.includes(p)),
+        all_programs_network: netPrograms.length === 0,
+      };
+      return JSON.stringify(o.grantNetwork ? o.grantNetwork(full) : full);
+    },
   });
   return state;
 }

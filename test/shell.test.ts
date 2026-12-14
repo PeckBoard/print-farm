@@ -249,12 +249,27 @@ s.listen(0, "127.0.0.1", () => console.log(s.address().port));`;
       delete host.settings.bridge_url;
     }
   });
-
   it("refuses a program the grant does not name", () => {
     installRealHost({ home: HOME, binDirs: [BIN], programs: ["orca-slicer"], settings: { printer_addresses: ["http://127.0.0.1:1"] } });
     invalidateStorageDir();
     try {
-      expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:1/x", binaryResponse: true })).toThrow(/program 'curl' is not granted/);
+      expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:1/x", binaryResponse: true })).toThrow(/does not let curl reach the network/);
+    } finally {
+      host = installRealHost({ home: HOME, binDirs: [BIN] });
+      invalidateStorageDir();
+    }
+  });
+
+  it("follows the grant, not the setting: a listed address left out of the grant is refused without running curl", () => {
+    // The operator unticked "Printer addresses" at consent; the setting
+    // still lists the (reachable) address.
+    const h = installRealHost({ home: HOME, binDirs: [BIN], settings: { printer_addresses: [origin] }, grantNetwork: (full) => ({ ...full, origins: [] }) });
+    invalidateStorageDir();
+    try {
+      expect(() => defaultTransport.request({ method: "GET", url: `${origin}/blob`, binaryResponse: true })).toThrow(
+        /is listed in Printer addresses but not in Print Farm's grant/,
+      );
+      expect(h.calls.some((c) => c.fn === "exec")).toBe(false);
     } finally {
       host = installRealHost({ home: HOME, binDirs: [BIN] });
       invalidateStorageDir();

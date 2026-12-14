@@ -4,7 +4,13 @@
 // load under vitest (tests install fakes with `setHostFunctionsForTesting`,
 // see test/realHost.ts).
 
-import { getSetting as sdkGetSetting, hostCall, httpRequest as sdkHttpRequest, callerScope as sdkCallerScope } from "peckboard-plugin-sdk";
+import {
+  getSetting as sdkGetSetting,
+  hostCall,
+  httpRequest as sdkHttpRequest,
+  callerScope as sdkCallerScope,
+  networkGrant as sdkNetworkGrant,
+} from "peckboard-plugin-sdk";
 
 export { hostCall };
 
@@ -152,4 +158,11 @@ export function callerScope(): { folder_id: string | null; session_id: string | 
     session_id: r?.session_id ?? null,
     authority: r?.authority === true,
   };
+}
+
+/// Print Farm's own effective network grant (`granted_network`, no
+/// capability): what the operator granted at consent, with the origins of
+/// the granted address settings resolved. Raw reply; see `parseNetGrant`.
+export function networkGrant(): unknown {
+  return sdkNetworkGrant();
 }

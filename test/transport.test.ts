@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { curlArgs, curlQuote, parseCurlMeta, needsCurl, pathOf, randomHex } from "../src/transport";
-import { curlTarget, parseOrigin, listEntries, originString } from "../src/origins";
+import { addressClass, curlTarget, hostPatternMatches, parseNetGrant, parseOrigin, listEntries, originString } from "../src/origins";
 
 describe("curl transport", () => {
   it("routes only binary/file/multipart/insecure requests to curl", () => {
@@ -70,7 +70,17 @@ describe("curl transport", () => {
 });
 
 describe("printer addresses (curl targets)", () => {
-  const granted = ["http://192.168.1.50:7125", "https://Printer.LAN.", "http://[fd00::5]"].map((s) => parseOrigin(s)!);
+  const origins = ["http://192.168.1.50:7125", "https://Printer.LAN.", "http://[fd00::5]"];
+  const full = {
+    hosts: ["127.0.0.1:7781"],
+    origins: origins.map((s) => originString(parseOrigin(s)!)),
+    loopback: true,
+    lan: true,
+    exec_network: true,
+    network_programs: ["curl"],
+    all_programs_network: false,
+  };
+  const granted = parseNetGrant(full);
 
   it("parses origins like Peckboard's origin settings", () => {
     expect(parseOrigin("http://192.168.1.50:7125/")).toEqual({ scheme: "http", host: "192.168.1.50", port: 7125 });
@@ -86,11 +96,12 @@ describe("printer addresses (curl targets)", () => {
     expect(listEntries({ mk4: "http://d" })).toEqual(["http://d"]);
     expect(listEntries(null)).toEqual([]);
   });
-
   it("rebuilds the target from the granted origin it matched", () => {
     expect(curlTarget("http://192.168.1.50:7125/server/files/upload", granted)).toBe("http://192.168.1.50:7125/server/files/upload");
     expect(curlTarget("https://printer.lan/api/files?x=1#frag", granted)).toBe("https://printer.lan:443/api/files?x=1");
     expect(curlTarget("http://[fd00::5]:80", granted)).toBe("http://[fd00::5]:80/");
+    // A granted host pattern (print-bridge's default address).
+    expect(curlTarget("http://127.0.0.1:7781/health", granted)).toBe("http://127.0.0.1:7781/health");
   });
 
   it("refuses every other target before curl runs", () => {
@@ -103,5 +114,62 @@ describe("printer addresses (curl targets)", () => {
     for (const url of ["file:///etc/passwd", "http://x@192.168.1.50:7125/", "http://192.168.1.50:7125@evil/", "gopher://192.168.1.50:7125/", "http://192.168.1.50:7125/a b"]) {
       expect(() => curlTarget(url, granted)).toThrow();
     }
+  });
+
+  it("follows the grant, not the setting: a listed address the operator left out is refused", () => {
+    const listed = origins.map((s) => parseOrigin(s)!);
+    const unticked = parseNetGrant({ ...full, origins: [] });
+    expect(() => curlTarget("http://192.168.1.50:7125/x", unticked, listed)).toThrow(
+      /http:\/\/192\.168\.1\.50:7125 is listed in Printer addresses but not in Print Farm's grant .*\(curl was not run\)/,
+    );
+    // Not listed at all: the usual hint.
+    expect(() => curlTarget("http://192.168.1.99/x", unticked, listed)).toThrow(/not one of Print Farm's printer addresses/);
+    // A refused plugin (empty grant) reaches nothing.
+    expect(() => curlTarget("http://127.0.0.1:7781/health", parseNetGrant({}), listed)).toThrow(/not one of/);
+    expect(() => curlTarget("http://192.168.1.50:7125/x", parseNetGrant(null), listed)).toThrow(/not in Print Farm's grant/);
+  });
+
+  it("applies the granted address classes and curl's network grant", () => {
+    expect(() => curlTarget("http://192.168.1.50:7125/x", parseNetGrant({ ...full, lan: false }))).toThrow(/local network .* LAN access/);
+    expect(() => curlTarget("http://[fd00::5]/x", parseNetGrant({ ...full, lan: false }))).toThrow(/LAN access/);
+    expect(() => curlTarget("http://127.0.0.1:7781/x", parseNetGrant({ ...full, loopback: false }))).toThrow(/loopback/);
+    // A DNS name is classed by Peckboard's resolver only (brokered HTTP); curl gets it.
+    expect(curlTarget("https://printer.lan/x", parseNetGrant({ ...full, lan: false }))).toBe("https://printer.lan:443/x");
+    for (const g of [{ ...full, exec_network: false }, { ...full, network_programs: [] }]) {
+      expect(() => curlTarget("http://192.168.1.50:7125/x", parseNetGrant(g))).toThrow(/does not let curl reach the network/);
+    }
+    expect(curlTarget("http://192.168.1.50:7125/x", parseNetGrant({ ...full, network_programs: [], all_programs_network: true }))).toBe(
+      "http://192.168.1.50:7125/x",
+    );
+  });
+
+  it("matches host patterns and address classes like Peckboard's guard", () => {
+    expect(hostPatternMatches("127.0.0.1:7781", "127.0.0.1", 7781)).toBe(true);
+    expect(hostPatternMatches("127.0.0.1:7781", "127.0.0.1", 7782)).toBe(false);
+    expect(hostPatternMatches("printer.lan", "printer.lan", 8080)).toBe(true);
+    expect(hostPatternMatches("*.example.org", "a.example.org", 443)).toBe(true);
+    expect(hostPatternMatches("*.example.org", "example.org", 443)).toBe(false);
+    expect(hostPatternMatches("[fd00::5]:80", "fd00::5", 80)).toBe(true);
+    expect(hostPatternMatches("*", "anything", 1)).toBe(true);
+    expect(addressClass("127.0.0.2")).toBe("loopback");
+    expect(addressClass("::1")).toBe("loopback");
+    expect(addressClass("172.20.1.1")).toBe("lan");
+    expect(addressClass("100.64.0.1")).toBe("lan");
+    expect(addressClass("fe80::1")).toBe("lan");
+    expect(addressClass("::ffff:192.168.0.1")).toBe("lan");
+    expect(addressClass("93.184.216.34")).toBeNull();
+    expect(addressClass("printer.lan")).toBeNull();
+  });
+
+  it("reads a granted_network reply, anything missing as not granted", () => {
+    expect(parseNetGrant({ origins: ["http://a:1", "bad", 5], hosts: "x" })).toEqual({
+      hosts: [],
+      origins: [{ scheme: "http", host: "a", port: 1 }],
+      loopback: false,
+      lan: false,
+      exec_network: false,
+      network_programs: [],
+      all_programs_network: false,
+    });
   });
 });

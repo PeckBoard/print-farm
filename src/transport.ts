@@ -14,8 +14,10 @@
 //             dir (program output is lossy UTF-8), which is read back with
 //             the path functions and removed. The guard does not see curl's
 //             connections, so the plugin checks the target itself first
-//             (`curlTarget`: only the granted origins, rebuilt from the
-//             origin it matched) and passes headers, Digest credentials and
+//             against its own grant as Peckboard reports it (`curlTarget`:
+//             only the granted origins and hosts, rebuilt from the origin
+//             it matched; a printer address the operator left out of the
+//             grant is refused) and passes headers, Digest credentials and
 //             text bodies in an in-memory config file (`-K`), never in argv.
 //
 // Drivers only see `Transport`; tests inject a fake.
@@ -24,7 +26,7 @@ import { httpRequest, run } from "./host";
 import { parseDigestChallenge, digestAuthorization } from "./digest";
 import { storageDir, readB64, removePath } from "./storage";
 import { base64ToUtf8 } from "./b64";
-import { curlTarget, grantedOrigins, originOf } from "./origins";
+import { curlTarget, currentGrant, originOf, printerAddresses } from "./origins";
 
 export interface MultipartForm {
   /// Plain string fields (sent with curl --form-string: no @/< magic).
@@ -142,8 +144,8 @@ function readAllB64(path: string): string {
 function curlRequest(req: HttpReq): HttpRes {
   const binary = !!req.binaryResponse;
   const timeout = Math.min((req.timeoutSecs ?? 30) + 15, 600);
-  // Refused here, before curl runs, unless the origin is granted.
-  const target = curlTarget(req.url, grantedOrigins());
+  // Refused here, before curl runs, unless Print Farm's grant covers it.
+  const target = curlTarget(req.url, currentGrant(), printerAddresses());
   const { args, files } = curlArgs(req, target);
   const out = `${storageDir()}/tmp/curl-${crypto.randomUUID()}`;
   try {
