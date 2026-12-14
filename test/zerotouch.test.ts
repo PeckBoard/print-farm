@@ -1,10 +1,26 @@
-// Pure pieces of zero-touch setup: wrapper resolution, model → profile
-// mapping, version comparison, install scheduling, and serial sync.
+// Setup detection (the plugin installs nothing; App Manager does) plus the
+// pure pieces around it: wrapper resolution, model → profile mapping,
+// version comparison, and serial sync.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeAll } from "vitest";
+import { mkdirSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { installRealHost, RealHost } from "./realHost";
+
+// OrcaSlicer detection: the program probe and the profile roots are other
+// modules' business; here they are switches.
+const orca: { bin: unknown; roots: Array<{ kind: "system" | "user"; path: string }> } = { bin: null, roots: [] };
+vi.mock("../src/slice", () => ({ findOrca: () => orca.bin }));
+vi.mock("../src/profiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/profiles")>()),
+  detectRoots: () => orca.roots,
+  invalidateRoots: () => {},
+}));
+
 import { parseWrapperExec, parseBinProbe, parseMachineFiles } from "../src/profiles";
 import { bambuMachineName, matchMachine, presetDefaults } from "../src/autoprofiles";
-import { versionLt, shouldStart, failureReason, parseSections, bridgeNeed, MIN_BRIDGE_VERSION } from "../src/setup";
+import { versionLt, bridgeNeed, appManagerView, ensureSetup, ensureSetupQuiet, invalidateSetup, MIN_BRIDGE_VERSION } from "../src/setup";
+import { invalidateStorageDir } from "../src/storage";
 import { serialFixes } from "../src/drivers/bambu";
 import { withCorrectedSerial, buildPrinter } from "../src/printers";
 import { PrinterRecord } from "../src/drivers/types";
@@ -97,35 +113,109 @@ describe("version comparison", () => {
   });
 });
 
-describe("install scheduling", () => {
-  const need = { kind: "missing" as const };
-  const t0 = 1_000_000_000;
-  it("starts when needed and nothing ran yet; never twice at once", () => {
-    expect(shouldStart(null, need, t0, false)).toBe(true);
-    expect(shouldStart(null, null, t0, false)).toBe(false);
-    expect(shouldStart({ status: "running", started_at: t0 }, need, t0, true)).toBe(false);
+describe("App Manager hand-off", () => {
+  it("names the catalog app and what to do with it", () => {
+    expect(appManagerView("orca", "install", "OrcaSlicer isn't installed")).toEqual({
+      status: "failed",
+      reason: "OrcaSlicer isn't installed",
+      app: "orca-slicer",
+      action: "install",
+      error: 'OrcaSlicer isn\'t installed. Install OrcaSlicer with App Manager (app "orca-slicer"), then check again.',
+    });
+    expect(appManagerView("bridge", "update", "old")).toMatchObject({ app: "print-bridge", action: "update", error: expect.stringContaining("Update print-bridge with App Manager") });
   });
-  it("waits an hour after a failure unless retried", () => {
-    const failed = { status: "failed" as const, started_at: t0, finished_at: t0 + 1000 };
-    expect(shouldStart(failed, need, t0 + 60_000, false)).toBe(false);
-    expect(shouldStart(failed, need, t0 + 60_000, true)).toBe(true);
-    expect(shouldStart(failed, need, t0 + 2 * 3600_000, false)).toBe(true);
+});
+
+describe("setup detection", () => {
+  const ROOT = resolve(__dirname, ".tmp-shell/zerotouch");
+  const HOME = join(ROOT, "home");
+  const STORE = join(HOME, ".local/share/peckboard-print-farm");
+  let host: RealHost;
+  // The bridge on 127.0.0.1:7781: null = not running.
+  let bridge: { version: string; printers: unknown[] } | null = null;
+
+  beforeAll(() => {
+    rmSync(ROOT, { recursive: true, force: true });
+    mkdirSync(HOME, { recursive: true });
+    host = installRealHost({
+      home: HOME,
+      http: (req) => {
+        if (!bridge) throw "connection refused";
+        if (req.url.endsWith("/health")) return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ version: bridge.version }) };
+        if (req.url.endsWith("/printers") && (req.method ?? "GET") === "GET") return { status: 200, body: JSON.stringify({ printers: bridge.printers }) };
+        return { status: 200, body: "{}" };
+      },
+    });
   });
-  it("doesn't loop an upgrade the latest release can't satisfy", () => {
-    const ok = { status: "succeeded" as const, started_at: t0, finished_at: t0 };
-    expect(shouldStart(ok, { kind: "upgrade" }, t0 + 3600_000, false)).toBe(false);
-    expect(shouldStart(ok, { kind: "upgrade" }, t0 + 13 * 3600_000, false)).toBe(true);
+
+  const reset = () => {
+    invalidateSetup();
+    invalidateStorageDir();
+  };
+
+  it("reports a missing storage dir readably and a missing OrcaSlicer, installing nothing", () => {
+    reset();
+    const s = ensureSetup();
+    expect(s.storage.status).toBe("failed");
+    expect(s.storage.reason).toBe("storage_unavailable");
+    expect(s.storage.error).toMatch(/the storage directory ~\/\.local\/share\/peckboard-print-farm does not exist\. Create it once \(mkdir -p /);
+    expect(s.orca).toMatchObject({ status: "failed", app: "orca-slicer", action: "install" });
+    expect(s.orca.error).toContain("OrcaSlicer isn't installed");
+    expect(s.orca.error).toContain('Install OrcaSlicer with App Manager (app "orca-slicer")');
+    expect(s.bridge).toBeNull();
+    // Nothing ran and no job bookkeeping was written.
+    expect(host.calls.filter((c) => c.fn === "exec")).toEqual([]);
+    expect([...host.store.keys()].filter((k) => k.startsWith("setup_"))).toEqual([]);
+
+    mkdirSync(STORE, { recursive: true });
+    reset();
+    expect(ensureSetup().storage).toEqual({ status: "ok" });
   });
-  it("upgrades at once when the minimum moved past what the last install aimed for", () => {
-    const ok = { status: "succeeded" as const, started_at: t0, finished_at: t0, target: "0.1.3" };
-    expect(shouldStart(ok, { kind: "upgrade", target: "0.1.4" }, t0 + 60_000, false)).toBe(true);
-    expect(shouldStart(ok, { kind: "upgrade", target: "0.1.3" }, t0 + 60_000, false)).toBe(false);
-    expect(shouldStart({ ...ok, target: undefined }, { kind: "upgrade", target: "0.1.4" }, t0 + 60_000, false)).toBe(true);
+
+  it("needs both the program and profiles; remembers ok until Check again", () => {
+    reset();
+    orca.bin = { argv: ["orca-slicer"], resolved: "/usr/bin/orca-slicer", via: "path" };
+    orca.roots = [];
+    expect(ensureSetup().orca.error).toContain("no OrcaSlicer printer profiles were found");
+    orca.roots = [{ kind: "system", path: "/usr/share/OrcaSlicer/resources/profiles" }];
+    expect(ensureSetup().orca).toEqual({ status: "ok" });
+    orca.bin = null;
+    expect(ensureSetup().orca.status).toBe("ok"); // remembered
+    expect(ensureSetup("orca").orca.status).toBe("failed"); // Check again re-detects
+    expect(ensureSetup().orca.status).toBe("failed");
+    orca.bin = { argv: ["orca-slicer"], resolved: "/usr/bin/orca-slicer", via: "path" };
+    expect(ensureSetup().orca.status).toBe("ok"); // a failure is never remembered
   });
-  it("reports the installer's own last lines as the reason", () => {
-    expect(failureReason("a\nb\n\ncurl: (6) Could not resolve host\n", 1)).toBe("a | b | curl: (6) Could not resolve host");
-    expect(failureReason("", null)).toBe("the installer stopped unexpectedly");
-    expect(parseSections("@@EXIT\n0\n@@LOG\nx\ny\n")).toEqual({ EXIT: "0", LOG: "x\ny" });
+
+  it("checks print-bridge only with a Bambu printer: missing, outdated, ok + serial fix", () => {
+    reset();
+    const p: PrinterRecord = { id: "p1", name: "Shop P1S", type: "bambu", host: "10.0.0.9", bambu: { serial: "01R00A431706531", access_code: "x" } };
+    host.store.set("printers/p1", p);
+    bridge = null;
+    let s = ensureSetup();
+    expect(s.bridge).toMatchObject({ status: "failed", app: "print-bridge", action: "install" });
+    expect(s.bridge!.error).toContain("print-bridge isn't running");
+    expect(s.bridge!.error).toContain('Install print-bridge with App Manager (app "print-bridge")');
+
+    bridge = { version: "0.1.6", printers: [] };
+    s = ensureSetup("bridge");
+    expect(s.bridge).toMatchObject({ status: "failed", action: "update", version: "0.1.6" });
+    expect(s.bridge!.error).toContain(`print-bridge 0.1.6 is older than ${MIN_BRIDGE_VERSION}`);
+    expect(s.bridge!.error).toContain("Update print-bridge with App Manager");
+
+    bridge = { version: MIN_BRIDGE_VERSION, printers: [{ id: "p1", serial: "01R00A431706531", detected_serial: "01P00A431400749" }] };
+    s = ensureSetup();
+    expect(s.bridge).toEqual({ status: "ok", version: MIN_BRIDGE_VERSION });
+    expect(s.notices).toEqual(["Shop P1S: serial corrected from 01R00A431706531 to 01P00A431400749 (read from the printer)"]);
+    expect((host.store.get("printers/p1") as PrinterRecord).bambu?.serial).toBe("01P00A431400749");
+  });
+
+  it("leaves a bridge on a custom URL to the user", () => {
+    reset();
+    host.settings.bridge_url = "http://10.0.0.5:7781";
+    bridge = null;
+    expect(ensureSetupQuiet()?.bridge).toEqual({ status: "ok" });
+    delete host.settings.bridge_url;
   });
 });
 

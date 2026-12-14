@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { curlArgs, parseCurlOutput, needsCurl, pathOf } from "../src/transport";
+import { curlArgs, parseCurlMeta, needsCurl, pathOf, randomHex } from "../src/transport";
 
 describe("curl transport", () => {
   it("routes only binary/file/multipart/insecure requests to curl", () => {
@@ -34,14 +34,17 @@ describe("curl transport", () => {
     expect(a[a.indexOf("--data-binary") + 1]).toBe("@/s/f");
   });
 
-  it("parses wrapper output (text and base64)", () => {
-    expect(parseCurlOutput("PFMETA 0 200 application/json\n{\"ok\":true}", false)).toEqual({
-      rc: 0,
-      res: { status: 200, headers: { "content-type": "application/json" }, body: '{"ok":true}', contentType: "application/json" },
-    });
-    const b = parseCurlOutput("PFMETA 0 200 image/jpeg\n/9j/AA==\n", true);
-    expect(b.res.bodyBase64).toBe("/9j/AA==");
-    expect(parseCurlOutput("PFMETA 7 000 \n", false).rc).toBe(7);
+  it("parses curl's -w meta line", () => {
+    expect(parseCurlMeta("PFMETA 200 application/json")).toEqual({ status: 200, contentType: "application/json" });
+    expect(parseCurlMeta("PFMETA 200 image/jpeg\n")).toEqual({ status: 200, contentType: "image/jpeg" });
+    expect(parseCurlMeta("PFMETA 000 ")).toEqual({ status: 0, contentType: undefined });
+    expect(() => parseCurlMeta("garbage")).toThrow(/unexpected/);
+  });
+
+  it("makes Digest cnonces from the CSPRNG", () => {
+    const a = randomHex(16);
+    expect(a).toMatch(/^[0-9a-f]{32}$/);
+    expect(randomHex(16)).not.toBe(a);
   });
 
   it("extracts the digest uri", () => {

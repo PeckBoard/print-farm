@@ -1,9 +1,10 @@
-// Hook + tool dispatch. Parses the `{ hook, payload }` envelope and routes each
-// call to its handler. The wasm export functions live in `index.ts`.
+// Hook + tool dispatch: routes each hook delivery to its handler. The
+// component export lives in `index.ts`.
 
 import { skip, allow, cancel, errMsg } from "./verdict";
 import { serveHttp, serveAuthed, errorBody } from "./http";
 import { TOOLS } from "./tools";
+import { runSliceJobs } from "./slice";
 
 export function dispatch(hook: string, payload: any): string {
   switch (hook) {
@@ -13,6 +14,15 @@ export function dispatch(hook: string, payload: any): string {
       return serveHttp(payload);
     case "http.request.authed":
       return serveAuthed(payload);
+    case "schedule.fire":
+      // Background slicing: queued jobs run here, one per firing, within
+      // the call deadline (programs cannot outlive a call).
+      try {
+        runSliceJobs();
+      } catch (e) {
+        return JSON.stringify({ verdict: "skip", error: errMsg(e) });
+      }
+      return skip();
     default:
       return skip();
   }

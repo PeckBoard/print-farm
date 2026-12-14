@@ -1,5 +1,17 @@
 import { describe, it, expect } from "vitest";
-import { flattenProfile, parseScan, parseRoots, parseKind, isBambuMachine, makeCliCompatible, cliSystemName } from "../src/profiles";
+import {
+  flattenProfile,
+  parseScan,
+  parseRoots,
+  parseKind,
+  isBambuMachine,
+  makeCliCompatible,
+  cliSystemName,
+  parseGrepFields,
+  scanText,
+  rootCandidates,
+} from "../src/profiles";
+import { newestUserId } from "../src/userpresets";
 
 const DB: Record<string, Record<string, unknown>> = {
   "fdm_filament_common": { type: "filament", name: "fdm_filament_common", from: "system", instantiation: "false", nozzle_temperature: ["200"], filament_density: ["1.24"] },
@@ -99,6 +111,61 @@ describe("scan parsing", () => {
       { kind: "system", path: "/a" },
       { kind: "user", path: "/u" },
     ]);
+  });
+
+  it("turns grep -H -Z matches into the scan TSV: first non-empty value of each key per file", () => {
+    const out = [
+      '/r/BBL/filament/a.json\0    "type": "filament",',
+      '/r/BBL/filament/a.json\0    "name": "Bambu PLA",',
+      '/r/BBL/filament/a.json\0    "inherits": "",',
+      '/r/BBL/filament/b.json\0\t"name" : "Base",\r',
+      '/r/BBL/filament/a.json\0    "inherits": "fdm_filament_pla",',
+      '/r/BBL/filament/a.json\0    "name": "later name is ignored",',
+      '/r/BBL/filament/b.json\0    "instantiation": "false"',
+      "noise without a separator",
+      "",
+    ].join("\n");
+    expect(parseGrepFields(out).split("\n")).toEqual([
+      "/r/BBL/filament/a.json\tfilament\tBambu PLA\tfdm_filament_pla\t",
+      "/r/BBL/filament/b.json\t\tBase\t\tfalse",
+    ]);
+    const e = parseScan(parseGrepFields(out), "/r", "BBL", "system");
+    expect(e.map((x) => [x.path, x.instantiable])).toEqual([
+      ["/r/BBL/filament/a.json", true],
+      ["/r/BBL/filament/b.json", false],
+    ]);
+  });
+
+  it("scans a file's text the same way (fallback without grep)", () => {
+    const text = JSON.stringify({ type: "machine", name: "Acme One", inherits: "fdm_machine_common", nested: { name: "x" } }, null, 4);
+    expect(scanText("/r/Acme/machine/x.json", text)).toBe("/r/Acme/machine/x.json\tmachine\tAcme One\tfdm_machine_common\t");
+  });
+
+  it("lists root candidates: explicit setting first, user dirs last", () => {
+    const c = rootCandidates("/a:/b::");
+    expect(c.slice(0, 2)).toEqual([
+      { kind: "system", path: "/a" },
+      { kind: "system", path: "/b" },
+    ]);
+    expect(c).toContainEqual({ kind: "system", path: "~/.local/share/orca-slicer/resources/profiles" });
+    expect(c).toContainEqual({ kind: "system", path: "~/.config/OrcaSlicer/system" });
+    expect(c.slice(-3)).toEqual([
+      { kind: "user", path: "~/.config/OrcaSlicer/user" },
+      { kind: "user", path: "~/.var/app/com.orcaslicer.OrcaSlicer/config/OrcaSlicer/user" },
+      { kind: "user", path: "~/.var/app/io.github.softfever.OrcaSlicer/config/OrcaSlicer/user" },
+    ]);
+    expect(rootCandidates("")[0]).toEqual({ kind: "system", path: "~/.local/share/orca-slicer/resources/profiles" });
+  });
+
+  it("picks the user-id dir with the newest .info updated_time", () => {
+    const out = [
+      "/u/default/filament/a.info\0updated_time = 100",
+      "/u/1234/machine/b.info\0updated_time = 300",
+      "/u/default/process/c.info\0updated_time = 200",
+      "/u/stray.info\0updated_time = 999",
+    ].join("\n");
+    expect(newestUserId(out, "/u")).toBe("1234");
+    expect(newestUserId("", "/u")).toBe("");
   });
 });
 

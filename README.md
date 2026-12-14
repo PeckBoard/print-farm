@@ -12,56 +12,61 @@ OrcaSlicer CLI.
   **Starting** (or resuming) a print moves hardware, so it always needs a
   human (see [Print Confirmation](#print-confirmation)).
 
-TypeScript → esbuild → `extism-js` → `dist/plugin.wasm`, same layout as
-`ssh-fleet` / `app-manager`. The page UI (`ui/`, three.js included) is a
-separate esbuild stage spliced into the served HTML (see `esbuild.js`).
+A Peckboard **component plugin** (TypeScript on the plugin SDK, QuickJS
+backend): `manifest.json` declares what it may do, `peck-plugin-build` turns
+`src/index.ts` into `dist/print-farm.wasm`. The page UI (`ui/`, three.js
+included) is bundled by `scripts/bundle-page.mjs` into a git-ignored module
+spliced into the served HTML.
 
 ```bash
-./build.sh        # npm install on first run, then dist/plugin.wasm
-npm test          # vitest (drivers vs fake HTTP, resolver, G-code, real shell scripts, UI helpers)
+npm ci            # also bundles the page (prepare)
+npm test          # vitest (drivers vs fake HTTP, resolver, G-code, real programs and files through test/realHost.ts, UI helpers)
+npm run build     # dist/print-farm.wasm (needs `peck-plugin` on PATH or PECK_PLUGIN)
 npm run typecheck # plugin + ui/
 ```
 
-## Permissions
+**Before first use**: install OrcaSlicer and (for Bambu printers) print-bridge
+with **App Manager**, and create the storage directory once:
+`mkdir -p ~/.local/share/peckboard-print-farm` (Peckboard lets the plugin write
+inside it, not create it). The page says so when something is missing.
 
-| Permission           | Why                                                                     |
-| -------------------- | ----------------------------------------------------------------------- |
-| `http_request`       | Printer + print-bridge JSON APIs on the LAN / loopback                  |
-| `process_exec_any`   | `curl` (binary / multipart / self-signed TLS), `orca-slicer`, file I/O  |
-| `data_store`         | Printer registry, file + job metadata, profile index cache              |
-| `ask_user`           | Human confirmation before an agent-requested print starts               |
-| `provide_mcp_tools`  | The MCP tools below                                                      |
-| `user_authority`     | The authenticated page API                                              |
-| `contribute_sidebar` | The Print Farm sidebar entry                                             |
+## Capabilities
+
+| Capability                | Why                                                                                                                                                                                                                    |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `http`                    | Printer and print-bridge JSON APIs: the origin in setting `bridge_url`, `127.0.0.1:7781`, and `*` with `lan` / `loopback` because printers are added at run time with any address (the grant cannot name them yet) |
+| `exec`                    | Programs by name only: `curl` (binary / multipart / self-signed TLS printer requests), `orca-slicer`, `unzip`, `grep`, `head`, `tail`, `dd`, `rm`, `cp`, `mv` (file work the path functions lack), `python3` (project-3MF stripping, optional), `sleep` (PrusaLink start polling) |
+| `exec-network`            | `curl` talks to printers                                                                                                                                                                                               |
+| `exec-home-read`          | App Manager's `orca-slicer` wrapper runs `$HOME/.local/share/orca-slicer/AppRun`, and programs only see the real home with this                                                                                         |
+| `paths`                   | Storage `~/.local/share/peckboard-print-farm` (read-write), `~/.config/print-bridge` (token, read), OrcaSlicer's profile and user-preset directories                                                                     |
+| `store`                   | Printer registry, file + job metadata, profile index cache, leases                                                                                                                                                     |
+| `settings`, `secrets`     | The settings below; `bridge_token` is secret                                                                                                                                                                           |
+| `questions`               | Human confirmation before an agent-requested print starts                                                                                                                                                              |
+| `user-authority`          | The authenticated page API                                                                                                                                                                                             |
+
+Hook `schedule.fire` (schedule `slice-jobs`, every 5 s) runs queued slices.
 
 ## Settings
 
 | Key                 | Default                         | Notes                                                                 |
 | ------------------- | ------------------------------- | --------------------------------------------------------------------- |
-| `bridge_url`        | `http://127.0.0.1:7781`         | print-bridge sidecar                                                  |
-| `bridge_token`      | `~/.config/print-bridge/token`  | secret; sent as `Authorization: Bearer`. Empty = read `${XDG_CONFIG_HOME:-~/.config}/print-bridge/token` (written by the automatic print-bridge install); never logged or sent to the UI |
-| `orca_path`         | `orca-slicer`                   | name on PATH or absolute path (AppImage ok); the default also falls back to `~/.local/bin/orca-slicer`, then flatpak (see OrcaSlicer) |
-| `orca_profiles_dir` | auto-detect                     | `:`-separated vendor roots (`<root>/<Vendor>/{machine,filament,process}`) |
-| `orca_headless`     | `auto`                          | `auto` = wrap in `xvfb-run -a` when no `$DISPLAY`/`$WAYLAND_DISPLAY` and xvfb-run exists; `always`; `never` |
+| `bridge_url`        | `http://127.0.0.1:7781`         | print-bridge sidecar; written only by an admin in Settings            |
+| `bridge_token`      | `~/.config/print-bridge/token`  | secret; sent as `Authorization: Bearer`. Empty (or not granted) = read `~/.config/print-bridge/token` (written by print-bridge's install; a custom `XDG_CONFIG_HOME` needs this setting); never logged or sent to the UI |
+| `orca_path`         | `orca-slicer`                   | must stay `orca-slicer`: the plugin runs programs only by granted name from Peckboard's PATH |
+| `orca_profiles_dir` | auto-detect                     | `:`-separated vendor roots (`<root>/<Vendor>/{machine,filament,process}`); only directories inside the granted paths are read |
+| `orca_headless`     | `auto`                          | kept for compatibility: OrcaSlicer slices without a display; xvfb-run cannot run in Peckboard's sandbox, so `always` fails a slice with that reason |
 | `storage_dir`       | `~/.local/share/peckboard-print-farm` | see [Storage](#storage)                                         |
 
 ## Storage
 
-Uploaded models, sliced G-code, snapshots and slice-job scratch dirs live **on
-disk**, not in `data_store`:
-
-- `data_store` documents are capped at 256 KiB; models and G-code are MBs.
-- Printer uploads stream with curl straight from disk.
-- Core has no private plugin file API, so files are written via
-  `peckboard_exec_any`, which runs inside **Peckboard's agent sandbox**: the
-  Peckboard data dir is denied (read and write), the project folder is writable
-  only for MCP calls, and `<data_dir>/plugin-exec` only for UI calls. The only
-  place writable from both an agent's tool call and the UI is the sandbox's
-  writable `$HOME` set, hence `${XDG_DATA_HOME:-~/.local/share}/peckboard-print-farm`
-  (`files/`, `jobs/<id>/`, `snapshots/`). A `storage_dir` override must stay
-  inside that writable set.
-
-Metadata (file records, slice jobs, print jobs, printers) is in `data_store`.
+Uploaded models, sliced G-code, snapshots and slice-job dirs live **on disk**,
+not in the store (documents are capped at 256 KiB; models and G-code are MBs,
+and printer uploads stream with curl straight from disk). The directory is the
+plugin's granted path `~/.local/share/peckboard-print-farm` (`files/`,
+`jobs/<id>/`, `snapshots/`, `captures/`, `tmp/`): chunks are written with
+`write-path`, small files read with `read-path`, larger ranges cut with `dd`.
+It must exist (create it once); a `storage_dir` override must lie inside a
+granted path.
 
 ## UI API
 
@@ -142,7 +147,7 @@ type Print = {
 | `GET prints`                  | —                                                                                                        | `{prints: Print[]}`                                            |
 | `POST prints/:id/start`       | start a queued / agent-requested print                                                                    | `{print: Print}`                                               |
 | `POST prints/:id/dismiss`     | drop a queued print without starting it (file stays on the printer)                                      | `{print: Print}` (status `declined`)                           |
-| `GET diagnostics` (`?bridge=1`) | —                                                                                                      | `{orca: {orca_path, orca_found, orca_resolved, orca_via: "path"\|"local"\|"flatpak"\|null, display, xvfb_run, headless_mode, curl_found}, bridge_url, bridge: {reachable, version?, token_source: "setting"\|"file"\|"none", error?} \| null, profile_roots}` — `bridge` probes `GET {bridge_url}/health` only when a Bambu printer exists or `?bridge=1`, else `null` |
+| `GET diagnostics` (`?bridge=1`) | —                                                                                                      | `{orca: {orca_path, orca_found, orca_resolved, orca_via: "path"\|null, orca_error, display: false, xvfb_run: null, headless_mode, curl_found}, bridge_url, bridge: {reachable, version?, token_source: "setting"\|"file"\|"none", error?} \| null, profile_roots}` — `bridge` probes `GET {bridge_url}/health` only when a Bambu printer exists or `?bridge=1`, else `null` |
 
 Upload flow: `POST uploads {name, data_base64: <first ≤1 MiB>}` → `file.id`,
 then `POST uploads/:id/chunk {offset: file.size, data_base64}` repeatedly, the
@@ -172,24 +177,22 @@ last with `done: true`. Retry a failed chunk with the `size` the error reports.
   40 s)"), per-type fields, saved-secret state, default Orca profiles. Bambu
   rows show the print-bridge status and any serial Print Farm corrected.
 
-### Zero-Touch Setup
+### Setup
 
-Nothing needs installing or picking by hand (`src/setup.ts`,
-`src/autoprofiles.ts`). Page load (`GET setup`) and the tools check what's
-missing and start installs as detached background jobs; the page shows a
-"Setting up … (downloading ~N MB)" banner with progress, and on failure the
-installer's own error plus **Retry** (`POST setup/{orca|bridge}/retry`; a
-failed install is not retried on its own for an hour).
+Print Farm no longer installs anything itself (since 1.0: programs a
+component plugin runs end with their call, cannot create the directories they
+would install into, and a systemd service written by a plugin would run
+outside Peckboard's sandbox). Page load (`GET setup`) and the tools check
+what's missing and say what to do; **Retry** probes again.
 
-- **OrcaSlicer** — when no profile tree is found (and `orca_profiles_dir` is
-  unset): the latest AppImage is extracted (no FUSE, no root) into
-  `~/.local/share/orca-slicer` behind a `~/.local/bin/orca-slicer` wrapper,
-  the same layout as App Manager's recipe. Profile detection follows wrapper
-  scripts (`exec "<path>"`) and symlinks, and checks
-  `~/.local/share/orca-slicer/resources/profiles` directly.
+- **OrcaSlicer** — install it with App Manager (app `orca-slicer`: the
+  AppImage extracted into `~/.local/share/orca-slicer` behind a
+  `~/.local/bin/orca-slicer` wrapper). `~/.local/bin` must be on Peckboard's
+  PATH: the plugin runs `orca-slicer` only by name.
 - **print-bridge** — when a Bambu printer exists and the bridge on the default
-  `127.0.0.1:7781` is missing, unreachable, or older than 0.1.3: the release
-  binary (sha256-checked) into `~/.local/bin`, the existing token kept (or a
+  `127.0.0.1:7781` is missing, unreachable, or older than 0.1.7: install or
+  update it with App Manager (app `print-bridge`).
+- **Storage** — `~/.local/share/peckboard-print-farm` must exist.
   new one in `~/.config/print-bridge/token`), the systemd user unit written if
   missing, then `systemctl --user daemon-reload / enable / restart` and a
   best-effort `loginctl enable-linger`. Without a systemd user manager the
@@ -207,12 +210,15 @@ The printer must still be in LAN Only Mode (plus Developer Mode on recent
 firmware). Print Farm reads the bridge token file when `bridge_token` is
 empty (re-read every ~30s).
 Manual check against a fake printer: `node test/fixtures/fake-moonraker.js
+Manual check against a fake printer: `node test/fixtures/fake-moonraker.js
 <port>` (serves a mid-print Moonraker + a JPEG webcam), `node
 test/fixtures/make-samples.js <dir>` (sample STL + G-code), then
 `node test/e2e/page-shots.mjs <base> <user> <pass> <out> <stl> <gcode>`
-against a scratch Peckboard with the printer added — it drives the flows and
-writes light / dark / phone screenshots.
-
+against a scratch Peckboard with the plugin installed and granted and the
+printer added — it drives the flows and writes light / dark / phone
+screenshots. Peckboard's plugin smoke scenario
+`scripts/plugin-smoke/print-farm.json` covers every capability against a fake
+bridge, a fake Moonraker and a fake `orca-slicer`.
 ## MCP Tools
 
 `printer_list`, `printer_status {printer?}`, `profile_list {kind?, vendor?, query?}`,
@@ -289,10 +295,12 @@ PrusaLink `.gcode`/`.bgcode`, the others `.gcode`).
 
 ## OrcaSlicer
 
-Command line (one detached job per slice, polled):
+Command line (one queued job per slice; the schedule `slice-jobs` runs the
+oldest queued job every 5 s, one at a time, inside one plugin call: the CLI
+gets up to 560 s of the 600 s call budget):
 
 ```
-[xvfb-run -a] orca-slicer --arrange 1 [--orient 1] --slice 0 \
+orca-slicer --arrange 1 [--orient 1] --slice 0 \
   --load-settings "<job>/printer.json;<job>/process.json" \
   --load-filaments "<job>/filament.json" \
   --outputdir <job>/out [--export-3mf result.gcode.3mf] <model>
@@ -300,32 +308,23 @@ Command line (one detached job per slice, polled):
 
 - Plain targets produce `<out>/plate_1.gcode`; Bambu targets (printer type
   `bambu`, vendor `BBL`, or `printer_model` "Bambu Lab …") produce
-- Finding the binary: `orca_path` if it resolves (`command -v`). When it is
-  the default `orca-slicer` and not on PATH, Print Farm tries
-  `$HOME/.local/bin/orca-slicer` (App Manager's AppImage wrapper —
-  Peckboard's PATH often lacks `~/.local/bin`), then flatpak
-  (`com.orcaslicer.OrcaSlicer`, legacy `io.github.softfever.OrcaSlicer`,
-  checked with `flatpak info`), run as
-  `flatpak run --filesystem=<storage_dir> <id>` so the sandbox can read the
-  model and write the job dir. `GET diagnostics` reports which one
-  (`orca_resolved`, `orca_via`).
   `<out>/result.gcode.3mf`. `result.json` (Linux) supplies error text.
+- Finding the binary: `orca-slicer` on Peckboard's PATH, checked with
+  `orca-slicer --help` (`GET diagnostics` reports it). No flatpak launch, no
+  absolute paths: the plugin runs programs only by their granted name.
 - The three JSONs are the selected presets **flattened** along `inherits`
   (looked up by name in the chosen vendor, then the user presets, then
   `OrcaFilamentLibrary` for filaments, then a name search over every root).
 - Estimates come from the G-code comments (`total estimated time`, `estimated
   printing time (normal mode)`, `filament used [mm]/[g]/[cm3]`, `total layers
-  count`); for `.gcode.3mf` the embedded `Metadata/plate_1.gcode` is read with
-  `unzip` or `python3` if available.
-- Profile roots auto-detected: the binary's `../resources/profiles`, common
-  install / flatpak paths, `~/.config/OrcaSlicer/system` (written on first GUI
-  run — the only copy when Orca is an un-extracted AppImage), and user presets
-  under `~/.config/OrcaSlicer/user/<id>/`.
-- Headless hosts: slicing itself needs no display, but the Linux build links
-  GTK and some versions refuse to start without one; `orca_headless=auto`
-  wraps the run in `xvfb-run -a` when there's no display and xvfb-run is
-  installed (`GET diagnostics` shows what was found).
-
+  count`), read with `head` / `tail`; the effective settings with `grep`; for
+  `.gcode.3mf` the embedded `Metadata/plate_1.gcode` is extracted with `unzip`.
+- Profile roots auto-detected among fixed install / flatpak paths,
+  `~/.config/OrcaSlicer/system` (written on first GUI run), and user presets
+  under `~/.config/OrcaSlicer/user/<id>/` (only directories inside the granted
+  paths).
+- Headless hosts: the CLI slices without a display; xvfb-run cannot run in
+  Peckboard's sandbox (no writable `/tmp`).
 ## Printer Controls
 
 Beyond start/pause/stop, each printer exposes what its driver supports

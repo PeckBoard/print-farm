@@ -133,7 +133,8 @@ export function resetProfileCache(): void {
   profileCache.clear();
 }
 
-/// Automatic installs (GET setup). See src/setup.ts.
+/// Setup check (GET setup): what's missing; installs go through App Manager.
+/// See src/setup.ts.
 export interface SetupItem {
   status: "ok" | "running" | "failed";
   reason?: string;
@@ -151,7 +152,7 @@ export interface Setup {
   notices: string[];
 }
 
-/// Fired on window when an automatic install finishes successfully.
+/// Fired on window when a setup component turns ok (e.g. installed with App Manager).
 export const SETUP_DONE = "pf-setup-done";
 /// Fired on window whenever the setup state was (re)loaded.
 export const SETUP_CHANGED = "pf-setup-changed";
@@ -162,12 +163,12 @@ export function openPrinter(id: string): void {
   window.dispatchEvent(new CustomEvent(OPEN_PRINTER, { detail: { id } }));
 }
 
-/// Why slicing / profile picking waits on the automatic OrcaSlicer setup, or
-/// null when it's done. One wording for every surface (picker, Slice button).
+/// Why slicing / profile picking waits on OrcaSlicer, or null when it's
+/// ready. One wording for every surface (picker, Slice button).
 export function orcaSetupMessage(): string | null {
   const s = state.setup?.orca;
-  if (s?.status === "running") return "Setting up OrcaSlicer…";
-  if (s?.status === "failed") return "OrcaSlicer setup failed — see Retry above.";
+  if (s?.status === "running") return "Checking OrcaSlicer…";
+  if (s?.status === "failed") return "OrcaSlicer isn't set up — install it with App Manager (see above).";
   return null;
 }
 

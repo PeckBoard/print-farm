@@ -30,11 +30,12 @@ import { withSpools } from "./spools";
 import { runControl, parseControl, guardControl, describeAction, validRemoteName, remoteFiles } from "./control";
 import { takeCapture, publicCapture, listCaptures, requireCapture, readImageB64 } from "./captures";
 
-/// A one-line note for an agent while an automatic install runs/failed.
+/// A one-line note for an agent when a component is missing or outdated.
+/// Print Farm no longer installs anything itself: the user installs it with
+/// App Manager.
 function setupNote(what: string, v: SetupView | null | undefined): string | null {
   if (!v || v.status === "ok") return null;
-  if (v.status === "running") return `${what} is being installed automatically (${v.phase ?? "starting"}); try again in a few minutes.`;
-  return `${what} could not be installed automatically: ${v.error ?? "unknown error"}. The user can press Retry on the Print Farm page.`;
+  return `${what} is not ready: ${v.error ?? "unknown error"}. The user installs or updates it with App Manager, then presses Retry on the Print Farm page (agents cannot install it).`;
 }
 
 function driver(p: PrinterRecord) {
@@ -62,7 +63,7 @@ export function printerStatus(args: any): unknown {
 export function profileList(args: any): unknown {
   const note = setupNote("OrcaSlicer", ensureSetupQuiet()?.orca);
   const roots = detectRoots();
-  if (!roots.length) return { roots, vendors: [], hint: note ?? "no OrcaSlicer profiles yet; Print Farm installs them automatically — try again shortly" };
+  if (!roots.length) return { roots, vendors: [], hint: note ?? "no OrcaSlicer profiles on this host; the user installs OrcaSlicer with App Manager (app orca-slicer)" };
   if (!s(args.kind) || !s(args.vendor)) return { roots, vendors: listVendors(roots) };
   const kind = parseKind(args.kind);
   const q = s(args.query).toLowerCase();
@@ -136,7 +137,7 @@ export function sliceModel(args: any): unknown {
     target: job.target,
     profiles: job.profiles,
     requested: job.requested,
-    message: "Slicing in the background. Poll slice_status with job_id until status is succeeded or failed.",
+    message: "Queued: Print Farm slices it in the background within a few seconds (one job at a time, up to about 9 minutes each). Poll slice_status with job_id until status is succeeded or failed.",
   };
 }
 

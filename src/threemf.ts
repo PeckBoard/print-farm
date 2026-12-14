@@ -10,11 +10,12 @@
 // from the root model, `3D/Objects/*.model` components kept. A plain 3MF (no
 // Metadata/) is used as is.
 //
-// The copy is written by python3's zipfile (no zip tool on minimal hosts;
-// the model is too big to round-trip through the plugin). No python3 → the
-// original is sliced and Orca's own error says why if that fails.
+// The copy is written by python3's zipfile (the `python3` program the
+// manifest names; no zip tool on minimal hosts, and the model is too big to
+// round-trip through the plugin). No python3, or the operator did not grant
+// it → the original is sliced and Orca's own error says why if that fails.
 
-import { sh } from "./storage";
+import { run } from "./host";
 
 /// argv: <src.3mf> <dst.3mf>. Prints `stripped` (dst written) or `plain`.
 export const STRIP_3MF_PY = `import re, sys, zipfile
@@ -39,12 +40,9 @@ print("stripped")
 export function sliceableModel(src: string, dst: string): { path: string; stripped: boolean } {
   if (!/\.3mf$/i.test(src)) return { path: src, stripped: false };
   try {
-    const out = sh(
-      'command -v python3 >/dev/null 2>&1 || { echo nopython; exit 0; }; python3 -c "$1" "$2" "$3" 2>&1 || true',
-      [STRIP_3MF_PY, src, dst],
-      120,
-    ).trim();
-    if (out.split("\n").pop() === "stripped") return { path: dst, stripped: true };
+    const r = run("python3", ["-c", STRIP_3MF_PY, src, dst], 120);
+    const out = `${r.stdout ?? ""}`.trim();
+    if (r.exit_code === 0 && out.split("\n").pop() === "stripped") return { path: dst, stripped: true };
   } catch (_e) {
     /* fall through: slice the original */
   }

@@ -1,68 +1,65 @@
 // On-disk storage for uploaded models, sliced G-code, materialised profiles
-// and slice-job scratch dirs.
+// and slice-job dirs.
 //
-// WHY DISK (and why this dir): models and G-code run to tens of MB, far past
-// data_store's 256 KiB document cap, and the printer uploads stream them with
-// curl straight from disk. Core gives plugins no private file API, so files
-// are written with `peckboard_exec_any` — which runs inside Peckboard's agent
-// sandbox: the Peckboard data dir is DENIED (read and write), the caller's
-// project folder is writable only for MCP calls, and `<data_dir>/plugin-exec`
-// only for UI calls. The one location writable from BOTH an agent's tool call
-// and the UI is under $HOME's writable set, so the default is
-// `${XDG_DATA_HOME:-~/.local/share}/peckboard-print-farm` (override with the
-// `storage_dir` setting; it must stay inside the sandbox's writable set).
+// WHY DISK: models and G-code run to tens of MB, far past the store's 256 KiB
+// document cap, and the printer uploads stream them with curl straight from
+// disk. The directory is a granted path (capability `paths`, read-write
+// prefix `~/.local/share/peckboard-print-farm`): the plugin writes chunks with
+// `write-path`, lists with `list-path`, reads small files with `read-path`
+// (1 MiB cap, no offset), and uses plain programs for what the path
+// functions cannot do (`rm`, `cp`, `mv`, `dd` for ranged reads, `head` /
+// `tail`). Peckboard lets the plugin write inside the granted directory but
+// not create it: it must exist (the page and tools say so). The `storage_dir`
+// setting can point elsewhere only inside a granted prefix.
 //
-// Data crosses the wasm boundary as base64 in argv (no stdin on exec): writes
-// go in ≤96 KiB argv pieces, reads come back ≤768 KiB per call (exec stdout is
-// capped at 1 MiB). Metadata lives in data_store ("files").
+// Metadata lives in the store ("files").
 
-import { execAny, storeGet, storePut, storeList, storeDelete } from "./host";
+import { storeGet, storePut, storeList, storeDelete, runOk, readPath, writePath, listPath } from "./host";
 import { storageDirSetting } from "./config";
 import { nextSeq } from "./counter";
 import { utf8ToBase64 } from "./b64";
 import type { GcodeEstimate } from "./gcode";
 import type { Filament } from "./ams";
 
-// ── shell helper ────────────────────────────────────────────────────────────
+/// The storage root the manifest's path grant covers.
+export const DEFAULT_STORAGE_DIR = "~/.local/share/peckboard-print-farm";
+const SUBDIRS = ["files", "jobs", "snapshots", "captures", "tmp"];
 
-/// Run `sh -c script` with positional args; throws on non-zero exit.
-export function sh(script: string, args: string[] = [], timeoutSecs = 60): string {
-  const r = execAny("sh", ["-c", script, "sh", ...args], timeoutSecs);
-  if (r.timed_out) throw new Error("command timed out");
-  if (r.exit_code !== 0) {
-    const msg = (r.stderr || r.stdout || "").trim().split("\n").slice(-3).join(" | ");
-    throw new Error(msg || `command failed (exit ${r.exit_code})`);
-  }
-  return r.stdout;
+/// The storage dir is missing or outside the grant.
+export class StorageError extends Error {
+  code = "storage_unavailable";
 }
-
-// ── detached jobs ─────────────────────────────────────────────────────────────
-// Each exec may run in its own PID namespace, so a later poll's `kill -0`
-// can't see a job started by an earlier call. Jobs (with `$d` = their dir)
-// touch `$d/hb` every 5 s until they write `$d/exit`; polls (with `$d` and
-// `$pid`) count a fresh heartbeat as alive. No single quotes: both go inside
-// single-quoted `sh -c` scripts.
-
-export const JOB_HEARTBEAT = '(while [ ! -e "$d/exit" ]; do touch "$d/hb"; sleep 5; done) &';
-export const JOB_ALIVE =
-  'if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then echo 1; ' +
-  'elif [ -e "$d/hb" ] && [ $(( $(date +%s) - $(stat -c %Y "$d/hb") )) -lt 30 ]; then echo 1; else echo 0; fi';
 
 // ── storage dir ─────────────────────────────────────────────────────────────
 
 let cachedDir: string | null = null;
 
+/// The absolute storage dir with its subdirs created. Cached per instance.
 export function storageDir(): string {
   if (cachedDir) return cachedDir;
-  const override = storageDirSetting();
-  const out = sh(
-    'd=${1:-${XDG_DATA_HOME:-$HOME/.local/share}/peckboard-print-farm}; ' +
-      'mkdir -p "$d/files" "$d/jobs" "$d/snapshots" "$d/captures" && cd "$d" && pwd -P',
-    [override],
-  ).trim();
-  if (!out.startsWith("/")) throw new Error("could not resolve the storage dir");
-  cachedDir = out;
-  return out;
+  const root = storageDirSetting() || DEFAULT_STORAGE_DIR;
+  let abs: string;
+  try {
+    abs = listPath(root).path;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/unavailable|No such file/i.test(msg)) {
+      throw new StorageError(
+        `the storage directory ${root} does not exist. Create it once (mkdir -p ${root}): Peckboard lets Print Farm write inside it but not create it.`,
+      );
+    }
+    throw new StorageError(`the storage directory ${root} is not usable: ${msg}. It must lie inside the path Print Farm is granted (${DEFAULT_STORAGE_DIR}).`);
+  }
+  if (!abs.startsWith("/")) throw new StorageError("could not resolve the storage dir");
+  const have = new Set(listPath(abs).entries.filter((e) => e.kind === "dir").map((e) => e.name));
+  for (const d of SUBDIRS) if (!have.has(d)) writePath(`${abs}/${d}/.keep`, { content: "" }, { createDirs: true });
+  cachedDir = abs;
+  return abs;
+}
+
+/// Forget the cached dir (tests; a changed setting).
+export function invalidateStorageDir(): void {
+  cachedDir = null;
 }
 
 // ── pure helpers ────────────────────────────────────────────────────────────
@@ -86,7 +83,7 @@ export function kindOf(name: string): FileKind {
   return "other";
 }
 
-/// Split base64 into argv-sized pieces on 4-char boundaries.
+/// Split base64 into pieces on 4-char boundaries (validates the length).
 export function splitB64(b64: string, piece = 96 * 1024): string[] {
   const clean = b64.replace(/\s+/g, "");
   if (clean.length % 4 !== 0) throw new Error("data_base64 is not valid base64 (length)");
@@ -95,52 +92,79 @@ export function splitB64(b64: string, piece = 96 * 1024): string[] {
   return out;
 }
 
+function dirOf(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i > 0 ? path.slice(0, i) : "/";
+}
+
+function baseOf(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
 // ── raw file I/O ────────────────────────────────────────────────────────────
 
 export const MAX_CHUNK_B64 = 1024 * 1024; // per call; the UI request body is ≤2 MiB
 
+/// A file's size in bytes, or -1 when it does not exist.
+export function fileSize(path: string): number {
+  const name = baseOf(path);
+  const e = listPath(dirOf(path)).entries.find((x) => x.name === name);
+  return e && e.kind === "file" ? e.size : -1;
+}
+
 /// Append (or, with truncate, create) base64 data to an absolute path.
-/// Returns the file size afterwards.
-export function writeB64(path: string, b64: string, truncate: boolean): number {
+/// Returns the file size afterwards (`prevSize` = the size before an
+/// append, when the caller knows it).
+export function writeB64(path: string, b64: string, truncate: boolean, prevSize?: number): number {
   if (b64.length > MAX_CHUNK_B64 * 2) throw new Error("chunk too large; send ≤1 MiB of base64 per call");
-  const pieces = splitB64(b64);
-  const out = sh(
-    'f=$1; t=$2; shift 2; if [ "$t" = 1 ]; then : > "$f" || exit 1; fi; ' +
-      '{ for a in "$@"; do printf %s "$a"; done; } | base64 -d >> "$f" && wc -c < "$f"',
-    [path, truncate ? "1" : "0", ...pieces],
-    120,
-  );
-  return Number(out.trim()) || 0;
+  const clean = splitB64(b64).join("");
+  const before = truncate ? 0 : (prevSize ?? Math.max(0, fileSize(path)));
+  const r = writePath(path, { content_base64: clean }, { append: !truncate, createDirs: true });
+  return before + (Number(r?.bytes_written) || 0);
 }
 
 export function writeText(path: string, text: string): void {
-  // Text goes through base64 too so any byte survives argv intact.
   writeB64(path, utf8ToBase64(text), true);
 }
 
 export const MAX_READ = 768 * 1024;
 
-/// Read `length` bytes at `offset` as base64, plus the total size.
+/// Read `length` bytes at `offset` as base64, plus the total size. A whole
+/// small file comes straight from `read-path`; a range of a larger one is
+/// cut with `dd` into the storage tmp dir first (read-path has no offset).
 export function readB64(path: string, offset: number, length: number): { size: number; data_base64: string } {
   const len = Math.max(0, Math.min(length, MAX_READ));
   const off = Math.max(0, Math.floor(offset));
-  const out = sh(
-    'f=$1; s=$(wc -c < "$f") || exit 1; echo "$s"; ' +
-      'tail -c +$(($2 + 1)) "$f" | head -c "$3" | base64 -w0',
-    [path, String(off), String(len)],
-    60,
-  );
-  const nl = out.indexOf("\n");
-  return { size: Number(out.slice(0, nl).trim()) || 0, data_base64: out.slice(nl + 1).trim() };
+  const size = fileSize(path);
+  if (size < 0) throw new Error(`file not found: ${baseOf(path)}`);
+  if (off >= size || len === 0) return { size, data_base64: "" };
+  if (off === 0 && size <= len) {
+    return { size, data_base64: readPath(path, "base64").base64 ?? "" };
+  }
+  const tmp = `${storageDir()}/tmp/range-${crypto.randomUUID()}`;
+  try {
+    runOk("dd", [`if=${path}`, `of=${tmp}`, "bs=65536", "iflag=skip_bytes,count_bytes", `skip=${off}`, `count=${len}`, "status=none"], 60);
+    return { size, data_base64: readPath(tmp, "base64").base64 ?? "" };
+  } finally {
+    removePath(tmp);
+  }
 }
 
 /// First and last `n` bytes of a text file (G-code header/footer comments).
 export function headTail(path: string, n = 64 * 1024): string {
-  return sh('head -c "$2" "$1"; echo; echo "; ---PF-TAIL---"; tail -c "$2" "$1"', [path, String(n)], 60);
+  const head = runOk("head", ["-c", String(n), "--", path], 60);
+  const tail = runOk("tail", ["-c", String(n), "--", path], 60);
+  return `${head}\n; ---PF-TAIL---\n${tail}`;
 }
 
 export function removePath(path: string): void {
-  sh('rm -rf -- "$1"', [path]);
+  runOk("rm", ["-rf", "--", path], 60);
+}
+
+/// Move a file inside the storage dir; returns its size.
+export function moveFile(src: string, dst: string): number {
+  runOk("mv", ["--", src, dst], 60);
+  return Math.max(0, fileSize(dst));
 }
 
 // ── file registry ───────────────────────────────────────────────────────────
@@ -200,30 +224,25 @@ export function deleteFile(id: string): void {
 /// Chunked upload: create (offset 0) or continue a file. Idempotent per
 /// offset: a retried chunk whose offset doesn't match the current size fails
 /// with the expected offset so the client can resume.
-export function uploadChunk(
-  file: FileRecord,
-  offset: number,
-  dataB64: string,
-  done: boolean,
-): FileRecord {
+export function uploadChunk(file: FileRecord, offset: number, dataB64: string, done: boolean): FileRecord {
   if (file.complete) throw new Error("file upload already finished");
   if (offset !== file.size) throw new Error(`offset mismatch: expected ${file.size}`);
-  const size = dataB64 ? writeB64(file.path, dataB64, offset === 0) : file.size;
+  const size = dataB64 ? writeB64(file.path, dataB64, offset === 0, file.size) : file.size;
   const next: FileRecord = { ...file, size, complete: done };
   putFile(next);
   return next;
 }
 
-/// Copy a file from the caller's project folder (MCP calls run exec with the
-/// project folder as cwd) into storage.
+/// Copy a file from the caller's project folder (MCP calls run programs with
+/// the project folder as cwd) into storage.
 export function importProjectFile(relPath: string): FileRecord {
   const p = String(relPath || "").trim();
   if (!p || p.startsWith("/") || p.split(/[\\/]/).includes("..")) {
     throw new Error("path must be relative to the project folder, without '..'");
   }
   const rec = newFileRecord(p, "project");
-  const size = sh('cp -- "$1" "$2" && wc -c < "$2"', [p, rec.path], 120).trim();
-  const done: FileRecord = { ...rec, size: Number(size) || 0, complete: true };
+  runOk("cp", ["--", p, rec.path], 120);
+  const done: FileRecord = { ...rec, size: Math.max(0, fileSize(rec.path)), complete: true };
   putFile(done);
   return done;
 }

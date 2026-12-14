@@ -1,59 +1,51 @@
-// FFI layer: the Peckboard core host functions this plugin calls. Host calls
-// are kept LAZY (inside functions) so the pure modules load under vitest
-// without an Extism runtime. See peckboard/src/plugin/host.rs for the Rust
-// side of every function called here.
+// The Peckboard host functions this plugin calls, through the component SDK.
+// `hostCall` throws `HostError` on a denial (`denied: …`), a failed operation
+// or an `{"error": …}` reply. Calls stay inside functions so the pure modules
+// load under vitest (tests install fakes with `setHostFunctionsForTesting`,
+// see test/realHost.ts).
 
-type HostFn = (offset: bigint) => bigint;
+import { getSetting as sdkGetSetting, hostCall, httpRequest as sdkHttpRequest, callerScope as sdkCallerScope } from "peckboard-plugin-sdk";
 
-/// Call a host function and parse its JSON response, surfacing an
-/// `{"error": ...}` envelope (or a trap) as a thrown Error.
-export function hostCall(name: string, input: unknown): any {
-  const f = (Host.getFunctions() as Record<string, HostFn>)[name];
-  const mem = Memory.fromString(JSON.stringify(input));
-  const out = f(mem.offset as unknown as bigint);
-  const parsed = JSON.parse(Memory.find(out).readString());
-  if (parsed && parsed.error !== undefined && parsed.error !== null) {
-    throw new Error(String(parsed.error));
-  }
-  return parsed;
-}
+export { hostCall };
 
-// ── Settings ────────────────────────────────────────────────────────────────
+// ── Settings (capability `settings`; `bridge_token` also needs `secrets`) ──
 
 export function getSetting(key: string): any {
-  const result = hostCall("peckboard_get_plugin_setting", { key });
-  return result?.value ?? null;
+  return sdkGetSetting(key);
 }
 
-// ── Plugin document store (data_store; 256 KiB per document) ────────────────
+// ── Plugin document store (capability `store`; 256 KiB per document) ───────
 
 export function storePut(collection: string, key: string, data: unknown): void {
-  hostCall("peckboard_store_put", { collection, key, data });
+  hostCall("store_put", { collection, key, data });
 }
 
 export function storeGet(collection: string, key: string): any {
-  const result = hostCall("peckboard_store_get", { collection, key });
+  const result = hostCall("store_get", { collection, key });
   return result?.value ?? null;
 }
 
 /// Atomic create: true when this call wrote the row, false when it existed.
 /// `ttlSecs` > 0 lets a call steal a row older than that (a stale lock).
 export function storePutIfAbsent(collection: string, key: string, data: unknown, ttlSecs = 0): boolean {
-  return hostCall("peckboard_store_put_if_absent", { collection, key, data, ttl_secs: ttlSecs })?.acquired === true;
+  return hostCall("store_put_if_absent", { collection, key, data, ttl_secs: ttlSecs })?.acquired === true;
 }
+
 export function storeList(collection: string): Array<{ key: string; value: any }> {
-  const result = hostCall("peckboard_store_list", { collection });
+  const result = hostCall("store_list", { collection });
   return result?.items ?? [];
 }
 
 export function storeDelete(collection: string, key: string): void {
-  hostCall("peckboard_store_delete", { collection, key });
+  hostCall("store_delete", { collection, key });
 }
 
-// ── Process exec (process_exec_any) ─────────────────────────────────────────
-// One-shot, argv (no shell unless we run `sh -c`), stdin is /dev/null, 1 MiB
-// per output stream, timeout clamped to 600s, stdout decoded lossy-UTF-8 —
-// binary output must be base64-encoded by the command itself.
+// ── Programs (capability `exec`: only the programs the manifest names) ─────
+// One-shot argv (no shell), no stdin, 1 MiB per output stream decoded as
+// lossy UTF-8, timeout clamped to 600 s. The program runs confined: the
+// storage dir and granted paths are its only writable places outside its
+// private temp dir; it ends with the call (its process group is killed).
+// cwd = the caller's folder (MCP tools), else the temp dir.
 
 export interface ExecResult {
   exit_code: number | null;
@@ -62,18 +54,62 @@ export interface ExecResult {
   stdout_truncated: boolean;
   stderr_truncated: boolean;
   timed_out: boolean;
+  message?: string;
 }
 
-export function execAny(command: string, args: string[], timeoutSecs?: number): ExecResult {
-  const input: any = { command, args };
+export function run(program: string, args: string[], timeoutSecs?: number): ExecResult {
+  const input: any = { command: program, args };
   if (typeof timeoutSecs === "number") input.timeout_secs = timeoutSecs;
-  return hostCall("peckboard_exec_any", input) as ExecResult;
+  return hostCall("exec", input) as ExecResult;
 }
 
-// ── Outbound HTTP (http_request) ────────────────────────────────────────────
+/// Run a program; throw with the last lines of its output on a non-zero
+/// exit or a timeout. Returns stdout.
+export function runOk(program: string, args: string[], timeoutSecs = 60): string {
+  const r = run(program, args, timeoutSecs);
+  if (r.timed_out) throw new Error(`${program} timed out after ${timeoutSecs}s`);
+  if (r.exit_code !== 0) {
+    const msg = (r.stderr || r.stdout || "").trim().split("\n").slice(-3).join(" | ");
+    throw new Error(msg || `${program} failed (exit ${r.exit_code})`);
+  }
+  return r.stdout;
+}
+
+// ── Granted paths (capability `paths`) ─────────────────────────────────────
+// `~` expands to the home directory; every path must lie under a prefix the
+// manifest requests and the operator granted. Replies carry the resolved
+// absolute `path`.
+
+export interface PathEntry {
+  name: string;
+  kind: "file" | "dir" | "symlink" | "other";
+  size: number;
+}
+
+/// Up to 1 MiB of a file, as text (`utf8`) or base64.
+export function readPath(path: string, encoding: "utf8" | "base64" = "utf8"): { path: string; content?: string; base64?: string; size: number; truncated: boolean } {
+  return hostCall("read_path", { path, encoding });
+}
+
+/// Write (or append) up to 8 MiB; `create_dirs` makes missing parents below
+/// the granted prefix (the prefix itself must exist).
+export function writePath(
+  path: string,
+  data: { content?: string; content_base64?: string },
+  opts: { append?: boolean; createDirs?: boolean } = {},
+): { path: string; bytes_written: number } {
+  return hostCall("write_path", { path, ...data, append: opts.append === true, create_dirs: opts.createDirs === true });
+}
+
+/// A directory's entries (`recursive`: files only, names relative to `path`).
+export function listPath(path: string, recursive = false): { path: string; entries: PathEntry[]; truncated: boolean } {
+  return hostCall("list_path", { path, recursive });
+}
+
+// ── Outbound HTTP (capability `http`) ───────────────────────────────────────
 // String bodies only (request and response — the response is lossy UTF-8),
-// 5 MiB response cap, no redirects followed, TLS verified (no self-signed),
-// timeout 1..300s (default 30).
+// 5 MiB response cap, redirects returned, TLS verified (no self-signed),
+// timeout 1..300 s (default 30).
 
 export interface HostHttpResponse {
   status: number;
@@ -89,23 +125,23 @@ export function httpRequest(input: {
   body?: string;
   timeout_secs?: number;
 }): HostHttpResponse {
-  return hostCall("peckboard_http_request", input) as HostHttpResponse;
+  return sdkHttpRequest(input) as HostHttpResponse;
 }
 
-// ── Ask the user (ask_user) ─────────────────────────────────────────────────
+// ── Ask the user (capability `questions`) ───────────────────────────────────
 
 export function askUser(question: string, options: string[], token: string): void {
-  hostCall("peckboard_ask_user", { question, options, token });
+  hostCall("ask_user", { question, options, token });
 }
 
 export function getAnswer(token: string): { status: string; answer?: string; rejected?: boolean } {
-  return hostCall("peckboard_get_answer", { token });
+  return hostCall("get_answer", { token });
 }
 
 /// The trusted scope core resolved for this call; `authority` is true for an
 /// authenticated plugin-UI request, false for an MCP tool invocation.
 export function callerScope(): { folder_id: string | null; session_id: string | null; authority: boolean } {
-  const r = hostCall("peckboard_caller_scope", {});
+  const r = sdkCallerScope();
   return {
     folder_id: r?.folder_id ?? null,
     session_id: r?.session_id ?? null,

@@ -1,8 +1,12 @@
-// Slicing with the OrcaSlicer CLI, as a detached background job.
+// Slicing with the OrcaSlicer CLI, as a queued job run in the background.
 //
-// A slice can take minutes — past the plugin call budget and exec's 600s cap
-// — so the job is launched detached (nohup, output to a log, exit code to a
-// file) and polled. The CLI line (see buildOrcaArgs):
+// A program a component plugin runs ends with its call (Peckboard kills its
+// process group), so 0.x's detached `nohup` job is gone. `startSlice`
+// prepares the job dir and queues the job; the plugin's schedule
+// `slice-jobs` (hook `schedule.fire`, every 5 s, one firing at a time) runs
+// the oldest queued job synchronously within its call deadline (600 s; the
+// CLI gets SLICE_TIMEOUT_SECS) and settles it. `pollSlice` just reads the
+// job. The CLI line (see buildOrcaArgs):
 //
 //   orca-slicer --arrange 1 [--orient 1] --slice 0
 //     --load-settings "<job>/printer.json;<job>/process.json"
@@ -10,21 +14,29 @@
 //     --outputdir <job>/out [--export-3mf result.gcode.3mf] <model>
 //
 // `--slice 0` slices every plate; plain targets get `<out>/plate_1.gcode`,
-// Bambu targets get `<out>/result.gcode.3mf` (G-code embedded). On a headless
-// host the run is wrapped in `xvfb-run -a` when no DISPLAY is set and
-// xvfb-run is installed (setting `orca_headless`).
+// Bambu targets get `<out>/result.gcode.3mf` (G-code embedded). The CLI runs
+// without a display inside Peckboard's sandbox; xvfb-run cannot start there
+// (no writable /tmp), so the `orca_headless: always` setting fails the job
+// with that reason.
 //
 // Before the run: the presets are flattened and paired the way the CLI
-// checks them (profiles.ts makeCliCompatible), a project 3MF is reduced to
-// its geometry (threemf.ts), and an extracted AppImage install gets
-// `LD_LIBRARY_PATH=<install>/extra-lib` — where setup.ts drops the host
-// libraries it fetched rootless (the binary's RUNPATH is a CI build dir).
+// checks them (profiles.ts makeCliCompatible) and a project 3MF is reduced to
+// its geometry (threemf.ts).
 
-import { storeGet, storePut, storeList, storePutIfAbsent } from "./host";
+import { storeGet, storePut, storeList, storePutIfAbsent, storeDelete, run, readPath, listPath, writePath } from "./host";
 import { nextSeq } from "./counter";
 import { orcaPath, orcaHeadless, DEFAULT_ORCA_PATH } from "./config";
-import { sh, storageDir, requireFile, newFileRecord, putFile, FileRecord, writeText, JOB_HEARTBEAT, JOB_ALIVE } from "./storage";
-import { parseGcodeEstimate, GcodeEstimate, parseEffective, EffectiveSettings, EFFECTIVE_AWK } from "./gcode";
+import { storageDir, requireFile, newFileRecord, putFile, FileRecord, writeText, moveFile, headTail, removePath } from "./storage";
+import {
+  parseGcodeEstimate,
+  GcodeEstimate,
+  parseEffective,
+  EffectiveSettings,
+  EFFECTIVE_LAYER_RE,
+  EFFECTIVE_LAYER_LINES,
+  EFFECTIVE_CONFIG_RE,
+  effectiveLines,
+} from "./gcode";
 import { resolveProfile, isBambuMachine, makeCliCompatible } from "./profiles";
 import { sliceableModel } from "./threemf";
 import { getPrinter } from "./printers";
@@ -53,11 +65,16 @@ export type SliceTarget = "gcode" | "gcode.3mf";
 export interface SliceJob {
   id: string;
   status: "running" | "succeeded" | "failed";
+  /// While `status` is "running": waiting for the schedule, or slicing.
+  phase?: "queued" | "slicing";
+  /// When the schedule started the CLI (ms).
+  started_at?: number;
   model_file_id: string;
   printer_id?: string;
   profiles: { printer: string; filament: string; process: string; vendor?: string };
   target: SliceTarget;
   dir: string;
+  /// 0.x: the detached job's pid. Always 0 since 1.0.
   pid: number;
   command: string[];
   result_file_id?: string;
@@ -91,7 +108,7 @@ export interface SliceEffective {
 // ── pure ────────────────────────────────────────────────────────────────────
 
 export interface OrcaArgsInput {
-  /// The program — a single path, or an argv prefix (`flatpak run … <id>`).
+  /// The program — a single name, or an argv prefix.
   orca: string | string[];
   modelPath: string;
   jobDir: string;
@@ -117,69 +134,27 @@ export function buildOrcaArgs(i: OrcaArgsInput): string[] {
   return a;
 }
 
-/// Flatpak app ids OrcaSlicer has shipped under (current first).
-export const ORCA_FLATPAK_IDS = ["com.orcaslicer.OrcaSlicer", "io.github.softfever.OrcaSlicer"];
-
 export interface OrcaResolution {
   /// argv prefix that launches OrcaSlicer.
   argv: string[];
-  /// What was found, for diagnostics (a path, or `flatpak run <id>`).
+  /// What was found, for diagnostics.
   resolved: string;
-  via: "path" | "local" | "flatpak";
+  via: "path";
 }
 
-/// Pick how to launch OrcaSlicer from the probe's findings. Pure — tested.
-/// The configured command wins when it resolves; only the default
-/// `orca-slicer` falls back to ~/.local/bin (App Manager's AppImage wrapper,
-/// often missing from Peckboard's PATH), then flatpak. The flatpak sandbox
-/// gets the storage dir (models + job dirs) mounted read-write. Any other
-/// launch of the extracted AppImage install runs under
-/// `env LD_LIBRARY_PATH=<install>/extra-lib` (where setup.ts puts the host
-/// libraries it fetched), so it works with an old wrapper, a bare AppRun
-/// `orca_path`, or no wrapper at all.
-export function resolveOrca(setting: string, probe: Record<string, string>, storage: string): OrcaResolution | null {
-  const withLibs = (argv: string[]) => (probe.extralib ? ["env", `LD_LIBRARY_PATH=${probe.extralib}`, ...argv] : argv);
-  if (probe.path) return { argv: withLibs([setting]), resolved: probe.path, via: "path" };
-  if (setting !== DEFAULT_ORCA_PATH) return null;
-  if (probe.local) return { argv: withLibs([probe.local]), resolved: probe.local, via: "local" };
-  if (probe.flatpak) {
-    return { argv: ["flatpak", "run", `--filesystem=${storage}`, probe.flatpak], resolved: `flatpak run ${probe.flatpak}`, via: "flatpak" };
+/// Is `orca_path` something a component plugin can run: a bare program name
+/// (it may only run programs by name, and only the ones its grant names)?
+/// Pure — tested.
+export function orcaProgramProblem(setting: string): string | null {
+  if (!setting || /[\/\\\s]/.test(setting)) {
+    return `orca_path '${setting}' is not a program name: Print Farm can only run OrcaSlicer by name (${DEFAULT_ORCA_PATH}) from Peckboard's PATH`;
+  }
+  if (setting !== DEFAULT_ORCA_PATH) {
+    return `orca_path '${setting}' is not a program Print Farm is allowed to run; use ${DEFAULT_ORCA_PATH}`;
   }
   return null;
 }
 
-/// Parse `key=value` lines. Pure.
-export function parseKv(out: string): Record<string, string> {
-  const kv: Record<string, string> = {};
-  for (const line of out.split("\n")) {
-    const i = line.indexOf("=");
-    if (i > 0) kv[line.slice(0, i)] = line.slice(i + 1).trim();
-  }
-  return kv;
-}
-
-// $1 = configured command, $2 = 1 to probe the default's fallbacks.
-const ORCA_PROBE = [
-  'o="$HOME/.local/share/orca-slicer"; [ -e "$o/AppRun" ] && echo "extralib=$o/extra-lib"',
-  'o=$1; p=$(command -v "$o" 2>/dev/null); echo "path=$p"',
-  'if [ -z "$p" ] && [ "$2" = 1 ]; then',
-  '  l="$HOME/.local/bin/orca-slicer"; [ -x "$l" ] && echo "local=$l"',
-  `  if command -v flatpak >/dev/null 2>&1; then for id in ${ORCA_FLATPAK_IDS.join(" ")}; do`,
-  '    flatpak info "$id" >/dev/null 2>&1 && { echo "flatpak=$id"; break; }',
-  '  done; fi',
-  'fi',
-].join("\n");
-
-function probeArgs(): string[] {
-  const o = orcaPath();
-  return [o, o === DEFAULT_ORCA_PATH ? "1" : "0"];
-}
-
-/// How to launch OrcaSlicer on this host, or null when it isn't installed.
-export function findOrca(): OrcaResolution | null {
-  return resolveOrca(orcaPath(), parseKv(sh(ORCA_PROBE + "\ntrue", probeArgs(), 30)), storageDir());
-
-}
 export interface PollResult {
   exited: boolean;
   exitCode: number | null;
@@ -189,42 +164,7 @@ export interface PollResult {
   resultJson: any | null;
 }
 
-/// Parse the poll script's output. Pure — tested.
-export function parsePoll(out: string): PollResult {
-  const sections: Record<string, string[]> = {};
-  let cur = "";
-  for (const line of out.split("\n")) {
-    const m = /^@@([A-Z]+)$/.exec(line);
-    if (m) {
-      cur = m[1];
-      sections[cur] = [];
-    } else if (cur) {
-      sections[cur].push(line);
-    }
-  }
-  const sec = (tag: string) => (sections[tag] ?? []).join("\n");
-  const exitRaw = sec("EXIT").trim();
-  const code = exitRaw === "" ? null : Number(exitRaw);
-  let resultJson: any = null;
-  const rj = sec("RESULT").trim();
-  if (rj) {
-    try {
-      resultJson = JSON.parse(rj);
-    } catch (_e) {
-      resultJson = null;
-    }
-  }
-  return {
-    exited: code !== null && isFinite(code),
-    exitCode: code !== null && isFinite(code) ? code : null,
-    alive: sec("ALIVE").trim() === "1",
-    outFiles: sec("LS").split("\n").map((s) => s.trim()).filter(Boolean),
-    logTail: sec("LOG"),
-    resultJson,
-  };
-}
-
-/// Decide a finished job's outcome. Pure — tested.
+/// Decide a finished run's outcome. Pure — tested.
 export function settle(p: PollResult, target: SliceTarget): { status: SliceJob["status"]; output?: string; error?: string } {
   if (!p.exited) {
     if (p.alive) return { status: "running" };
@@ -244,9 +184,51 @@ export function settle(p: PollResult, target: SliceTarget): { status: SliceJob["
   };
 }
 
+// ── OrcaSlicer on this host ─────────────────────────────────────────────────
+
+// `orca-slicer --help` takes about a second; status polls hit this often.
+const ORCA_TTL_MS = 20_000;
+let orcaMemo: { key: string; at: number; found: OrcaResolution | null; error: string | null } | null = null;
+
+/// How to launch OrcaSlicer on this host, or null when it isn't runnable.
+export function findOrca(): OrcaResolution | null {
+  return probeOrca().found;
+}
+
+function probeOrca(): { found: OrcaResolution | null; error: string | null } {
+  const setting = orcaPath();
+  const now = Date.now();
+  if (orcaMemo && orcaMemo.key === setting && now - orcaMemo.at < ORCA_TTL_MS) return orcaMemo;
+  let found: OrcaResolution | null = null;
+  let error = orcaProgramProblem(setting);
+  if (!error) {
+    try {
+      const r = run(setting, ["--help"], 30);
+      if (r.exit_code === 0 || /OrcaSlicer/i.test(r.stdout)) found = { argv: [setting], resolved: setting, via: "path" };
+      else error = (r.stderr || r.stdout || `exit ${r.exit_code}`).trim().split("\n").slice(-2).join(" | ");
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+  orcaMemo = { key: setting, at: now, found, error };
+  return orcaMemo;
+}
+
+export function invalidateOrca(): void {
+  orcaMemo = null;
+}
+
 // ── job store ───────────────────────────────────────────────────────────────
 
 const JOBS = "slice_jobs";
+/// Lease: the schedule firing that runs a job (TTL longer than a call).
+const RUN_LEASE = "slice_run";
+/// Lease: settles a job's output exactly once.
+const SETTLE_LEASE = "slice_settle";
+/// The CLI's own timeout, inside the 600 s call deadline (setup + settle).
+export const SLICE_TIMEOUT_SECS = 560;
+/// A job still "slicing" this long after it started lost its call.
+const STALE_MS = 660_000;
 
 export function getJob(id: string): SliceJob | null {
   return (storeGet(JOBS, id) as SliceJob) ?? null;
@@ -302,26 +284,6 @@ export function applyResolved(p: Presets, r: ResolvedSlice): Presets {
   return out;
 }
 
-/// Is there a display, or a usable xvfb-run? Returns the argv prefix.
-function headlessPrefix(): string[] {
-  const mode = orcaHeadless();
-  if (mode === "never") return [];
-  const out = sh(
-    'if [ "$1" = always ] || { [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; }; then command -v xvfb-run || true; fi',
-    [mode],
-    15,
-  ).trim();
-  return out ? ["xvfb-run", "-a"] : [];
-}
-
-const LAUNCH = [
-  'dir=$1; shift',
-  'mkdir -p "$dir/out" || exit 1',
-  'cd "$dir/out" || exit 1',
-  `nohup sh -c 'd=$1; shift; ${JOB_HEARTBEAT} "$@" > "$d/orca.log" 2>&1; echo $? > "$d/exit"' sh "$dir" "$@" > /dev/null 2>&1 < /dev/null &`,
-  'echo $!',
-].join("\n");
-
 /// Resolve a preset from candidates (farm fallbacks): the first that exists.
 function firstResolving(names: string[], kind: "process" | "filament", vendor?: string) {
   let err: unknown = null;
@@ -335,10 +297,18 @@ function firstResolving(names: string[], kind: "process" | "filament", vendor?: 
   throw err ?? new Error(`${kind}_profile is required (or set a default on the printer)`);
 }
 
+/// Prepare a slice and queue it; the schedule runs it (see runSliceJobs).
 export function startSlice(req: SliceRequest): SliceJob {
   const model = requireFile(req.file_id);
   if (!model.complete) throw new Error(`file ${model.id} is still uploading`);
   if (model.kind !== "model") throw new Error(`file ${model.id} (${model.name}) is not a model (STL/3MF/STEP/OBJ)`);
+  if (orcaHeadless() === "always") {
+    throw new Error("orca_headless is \"always\", but xvfb-run cannot run inside Peckboard's sandbox (no writable /tmp); OrcaSlicer slices without a display — set it to \"auto\"");
+  }
+  const orca = probeOrca();
+  if (!orca.found) {
+    throw new Error(`OrcaSlicer isn't runnable here (${orca.error ?? "not found"}). Install it with App Manager (app "orca-slicer") so ${DEFAULT_ORCA_PATH} is on Peckboard's PATH.`);
+  }
 
   const printer = req.printer_id ? getPrinter(req.printer_id) : null;
   if (req.printer_id && !printer) throw new Error(`unknown printer '${req.printer_id}'`);
@@ -365,26 +335,23 @@ export function startSlice(req: SliceRequest): SliceJob {
 
   const id = "j" + nextSeq("slice_seq");
   const dir = `${storageDir()}/jobs/${id}`;
-  sh('mkdir -p "$1/out"', [dir]);
+  writePath(`${dir}/out/.keep`, { content: "" }, { createDirs: true });
   const presets = applyResolved(makeCliCompatible(machine.profile, process.profile, filament.profile), resolved);
   writeText(`${dir}/printer.json`, JSON.stringify(presets.machine, null, 2));
   writeText(`${dir}/process.json`, JSON.stringify(presets.process, null, 2));
   writeText(`${dir}/filament.json`, JSON.stringify(presets.filament, null, 2));
   const modelPath = sliceableModel(model.path, `${dir}/model.3mf`).path;
 
-  const command = [
-    ...headlessPrefix(),
-    ...buildOrcaArgs({ orca: findOrca()?.argv ?? orcaPath(), modelPath, jobDir: dir, target, arrange: resolved.arrange, orient: resolved.orient }),
-  ];
-  const pid = Number(sh(LAUNCH, [dir, ...command], 30).trim());
+  const command = buildOrcaArgs({ orca: orca.found.argv, modelPath, jobDir: dir, target, arrange: resolved.arrange, orient: resolved.orient });
   const job: SliceJob = {
     id,
     status: "running",
+    phase: "queued",
     model_file_id: model.id,
     profiles: { ...names, vendor },
     target,
     dir,
-    pid: isFinite(pid) ? pid : 0,
+    pid: 0,
     command,
     requested: resolved,
   };
@@ -395,36 +362,92 @@ export function startSlice(req: SliceRequest): SliceJob {
   return job;
 }
 
-const POLL = [
-  'd=$1; pid=$2',
-  'echo @@EXIT; cat "$d/exit" 2>/dev/null',
-  `echo @@ALIVE; ${JOB_ALIVE}`,
-  'echo @@LS; ls -1 "$d/out" 2>/dev/null',
-  'echo @@RESULT; cat "$d/out/result.json" 2>/dev/null',
-  'echo @@LOG; tail -c 3000 "$d/orca.log" 2>/dev/null',
-  'true',
-].join("\n");
-
-/// Poll a job and, when it has finished, register its output as a file.
+/// A job's current state (the schedule settles it; nothing runs here).
 export function pollSlice(id: string): SliceJob {
   const job = getJob(id);
   if (!job) throw new Error(`unknown slice job '${id}'`);
-  if (job.status !== "running") return job;
-  const p = parsePoll(sh(POLL, [job.dir, String(job.pid)], 30));
+  return job;
+}
+
+function failJob(job: SliceJob, error: string, logTail?: string): SliceJob {
+  const next: SliceJob = { ...job, status: "failed", error };
+  delete next.phase;
+  if (logTail) next.log_tail = logTail.slice(-1500);
+  putJob(next);
+  storeDelete(RUN_LEASE, job.id);
+  return next;
+}
+
+/// The schedule's work (hook `schedule.fire`): fail jobs whose call was lost,
+/// then run the oldest queued job to the end. Returns the job it ran.
+export function runSliceJobs(now = Date.now()): SliceJob | null {
+  const running = listJobs().filter((j) => j.status === "running");
+  for (const j of running) {
+    // 0.x detached jobs died with the upgrade; a slicing job whose call hit
+    // the deadline never settled.
+    if ((j.pid > 0 && !j.phase) || (j.phase === "slicing" && now - (j.started_at ?? 0) > STALE_MS)) {
+      failJob(j, j.pid > 0 && !j.phase ? "the slice was interrupted by the Print Farm 1.0 upgrade; slice again" : "the slice did not finish within the plugin's 600 s call budget");
+    }
+  }
+  const queued = listJobs()
+    .filter((j) => j.status === "running" && (j.phase ?? "queued") === "queued" && !(j.pid > 0))
+    .sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
+  for (const candidate of queued) {
+    if (!storePutIfAbsent(RUN_LEASE, candidate.id, now, Math.ceil(STALE_MS / 1000))) continue;
+    const job = getJob(candidate.id);
+    if (!job || job.status !== "running" || job.phase === "slicing") continue;
+    return runJob({ ...job, phase: "slicing", started_at: now });
+  }
+  return null;
+}
+
+function runJob(job: SliceJob): SliceJob {
+  putJob(job);
+  let r;
+  try {
+    r = run(job.command[0], job.command.slice(1), SLICE_TIMEOUT_SECS);
+  } catch (e) {
+    return failJob(job, `OrcaSlicer could not be started: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const logTail = `${r.stdout ?? ""}${r.stderr ? "\n" + r.stderr : ""}`.slice(-3000);
+  try {
+    writeText(`${job.dir}/orca.log`, `${r.stdout ?? ""}${r.stderr ?? ""}`);
+  } catch (_e) {
+    /* the log is a convenience */
+  }
+  if (r.timed_out) return failJob(job, `OrcaSlicer did not finish within ${SLICE_TIMEOUT_SECS}s (Print Farm runs it inside one plugin call)`, logTail);
+  let outFiles: string[] = [];
+  try {
+    outFiles = listPath(`${job.dir}/out`).entries.filter((e) => e.kind === "file").map((e) => e.name);
+  } catch (_e) {
+    outFiles = [];
+  }
+  let resultJson: any = null;
+  if (outFiles.includes("result.json")) {
+    try {
+      resultJson = JSON.parse(readPath(`${job.dir}/out/result.json`).content ?? "");
+    } catch (_e) {
+      resultJson = null;
+    }
+  }
+  const p: PollResult = { exited: r.exit_code !== null, exitCode: r.exit_code, alive: false, outFiles, logTail, resultJson };
+  return settleJob(job, p);
+}
+
+/// Register a finished run's output (once: the settle lease).
+function settleJob(job: SliceJob, p: PollResult): SliceJob {
   const outcome = settle(p, job.target);
-  if (outcome.status === "running") return { ...job, log_tail: p.logTail.slice(-1500) };
-  // The page and an agent can poll the same job at once: one settles it.
-  if (!storePutIfAbsent("slice_settle", id, 1)) return { ...job, log_tail: p.logTail.slice(-1500) };
-  const next: SliceJob = { ...job, status: outcome.status, log_tail: p.logTail.slice(-1500) };
-  if (outcome.status === "failed") {
-    next.error = outcome.error;
+  if (!storePutIfAbsent(SETTLE_LEASE, job.id, 1)) return getJob(job.id) ?? job;
+  const next: SliceJob = { ...job, status: outcome.status === "running" ? "failed" : outcome.status, log_tail: p.logTail.slice(-1500) };
+  delete next.phase;
+  if (outcome.status !== "succeeded") {
+    next.error = outcome.error ?? "OrcaSlicer produced no output";
   } else if (outcome.output) {
     const model = requireFile(job.model_file_id);
     const base = model.name.replace(/\.[^.]+$/, "");
     const rec: FileRecord = newFileRecord(`${base}.${job.target}`, "slice");
-    const src = `${job.dir}/out/${outcome.output}`;
-    const size = sh('mv -- "$1" "$2" && wc -c < "$2"', [src, rec.path], 60).trim();
-    const done: FileRecord = { ...rec, size: Number(size) || 0, complete: true, slice_job: job.id };
+    const size = moveFile(`${job.dir}/out/${outcome.output}`, rec.path);
+    const done: FileRecord = { ...rec, size, complete: true, slice_job: job.id };
     const back = readBack(done, `${job.dir}/out`);
     if (back.estimate) done.estimate = back.estimate;
     if (job.target === "gcode.3mf") {
@@ -438,33 +461,38 @@ export function pollSlice(id: string): SliceJob {
     next.effective = effectiveBlock(back.effective, job);
   }
   putJob(next);
+  storeDelete(RUN_LEASE, job.id);
   return next;
 }
 
-/// Python fallback for `unzip -p <zip> <member>` (argv: zip, member). Passed
-/// as its own argument: quoting it inside the sh script broke it before.
-export const PY_UNZIP = "import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))";
-
 /// Estimate + effective settings from a finished slice's G-code (for a
-/// .gcode.3mf, the plate G-code is extracted first). One exec.
+/// .gcode.3mf, the plate G-code is extracted with `unzip` first).
 function readBack(f: FileRecord, outDir: string): { estimate?: GcodeEstimate; effective?: EffectiveSettings } {
+  let gcode = f.path;
+  let tmp = "";
   try {
-    const text = sh(
-      'f=$1; t="$2/plate.tmp"; ' +
-        'if [ "$3" = gcode.3mf ]; then ' +
-        'if command -v unzip >/dev/null 2>&1; then unzip -p "$f" Metadata/plate_1.gcode > "$t" 2>/dev/null; ' +
-        'elif command -v python3 >/dev/null 2>&1; then python3 -c "$5" "$f" Metadata/plate_1.gcode > "$t"; fi; ' +
-        'f=$t; fi; ' +
-        '[ -s "$f" ] || exit 0; head -c 65536 "$f"; echo; tail -c 65536 "$f"; echo; echo @@EFFECTIVE; awk "$4" "$f"; rm -f "$t"; true',
-      [f.path, outDir, f.kind, EFFECTIVE_AWK, PY_UNZIP],
-      120,
-    );
-    if (!text.trim()) return {};
-    const at = text.indexOf("\n@@EFFECTIVE\n");
-    const head = at >= 0 ? text.slice(0, at) : text;
-    return { estimate: parseGcodeEstimate(head), effective: at >= 0 ? parseEffective(text.slice(at + 13)) : undefined };
+    if (f.kind === "gcode.3mf") {
+      tmp = `${outDir}/plate`;
+      const u = run("unzip", ["-o", "-j", f.path, "Metadata/plate_1.gcode", "-d", tmp], 120);
+      if (u.exit_code !== 0) return {};
+      gcode = `${tmp}/plate_1.gcode`;
+    }
+    const head = headTail(gcode, 65536);
+    if (!head.replace("; ---PF-TAIL---", "").trim()) return {};
+    const layers = run("grep", ["-m", String(EFFECTIVE_LAYER_LINES), "-E", EFFECTIVE_LAYER_RE, "--", gcode], 120);
+    const config = run("grep", ["-E", EFFECTIVE_CONFIG_RE, "--", gcode], 120);
+    const text = effectiveLines(layers.exit_code === 0 ? layers.stdout : "", config.exit_code === 0 ? config.stdout : "");
+    return { estimate: parseGcodeEstimate(head), effective: text ? parseEffective(text) : undefined };
   } catch (_e) {
     return {};
+  } finally {
+    if (tmp) {
+      try {
+        removePath(tmp);
+      } catch (_e) {
+        /* best effort */
+      }
+    }
   }
 }
 
@@ -488,25 +516,24 @@ export function effectiveBlock(read: EffectiveSettings | undefined, job: Pick<Sl
   };
 }
 
-/// Diagnostics for the UI: is the CLI reachable, does it need xvfb?
+/// Diagnostics for the UI: is the CLI reachable, is curl there?
 export function orcaDiagnostics(): Record<string, unknown> {
-  const out = sh(
-    ORCA_PROBE +
-      '\necho "display=${DISPLAY:-}${WAYLAND_DISPLAY:-}"; echo "xvfb=$(command -v xvfb-run 2>/dev/null)"; ' +
-      'echo "curl=$(command -v curl 2>/dev/null)"; true',
-    probeArgs(),
-    30,
-  );
-  const kv = parseKv(out);
-  const orca = resolveOrca(orcaPath(), kv, storageDir());
+  const orca = probeOrca();
+  let curl = false;
+  try {
+    curl = run("curl", ["--version"], 15).exit_code === 0;
+  } catch (_e) {
+    curl = false;
+  }
   return {
     orca_path: orcaPath(),
-    orca_found: !!orca,
-    orca_resolved: orca?.resolved ?? null,
-    orca_via: orca?.via ?? null,
-    display: !!kv.display,
-    xvfb_run: kv.xvfb || null,
+    orca_found: !!orca.found,
+    orca_resolved: orca.found?.resolved ?? null,
+    orca_via: orca.found?.via ?? null,
+    orca_error: orca.error,
+    display: false,
+    xvfb_run: null,
     headless_mode: orcaHeadless(),
-    curl_found: !!kv.curl,
+    curl_found: curl,
   };
 }

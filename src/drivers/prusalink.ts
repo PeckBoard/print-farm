@@ -4,7 +4,7 @@
 // Auth: HTTP Digest (username default "maker" + the password from the
 // printer's settings screen) or, on older builds, X-Api-Key.
 
-import { execAny } from "../host";
+import { run } from "../host";
 import { Transport, HttpReq, jsonBody, expectOk } from "../transport";
 import {
   PrinterDriver,
@@ -77,8 +77,9 @@ export function jobIsFile(job: any, file: string): boolean {
   return [f.display_name, f.name].some((n) => typeof n === "string" && n.toLowerCase() === want);
 }
 
+/// Wait between start polls with the `sleep` program (QuickJS has no timers).
 function sleepSecs(s: number): void {
-  execAny("sleep", [String(s)], s + 5);
+  run("sleep", [String(s)], s + 5);
 }
 
 export function prusalinkDriver(p: PrinterRecord, t: Transport, wait: (secs: number) => void = sleepSecs): PrinterDriver {

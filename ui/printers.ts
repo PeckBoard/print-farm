@@ -22,8 +22,8 @@ const LAN_NOTE =
   "Bambu printers must be in LAN Only Mode (and Developer Mode on recent firmware); copy the access code from the printer's network settings.";
 
 /// print-bridge status banner (null until the bridge has been probed). The
-/// bridge installs itself (see setup.ts) — this only reports. `adding` = the
-/// add-printer form, before any Bambu printer exists to trigger the install.
+/// user installs the bridge with App Manager (see setup.ts) — this only
+/// reports. `adding` = the add-printer form, before any Bambu printer exists.
 export function bridgeBanner(b: Diagnostics["bridge"] | undefined, recheck?: () => void, adding = false): HTMLElement | null {
   if (!b) return null;
   if (b.reachable) {
@@ -39,8 +39,8 @@ export function bridgeBanner(b: Diagnostics["bridge"] | undefined, recheck?: () 
       h(
         "div",
         { class: "grow" },
-        h("b", { text: setup?.status === "running" ? "Setting up print-bridge…" : "print-bridge is set up automatically" }),
-        h("p", { text: "Bambu printers are reached through the print-bridge helper; Print Farm installs and starts it for you as soon as a Bambu printer is added. " + LAN_NOTE }),
+        h("b", { text: "Bambu printers need print-bridge" }),
+        h("p", { text: "Bambu printers are reached through the print-bridge helper. If it isn't running yet, install it with App Manager (app print-bridge). " + LAN_NOTE }),
       ),
     );
   }
@@ -137,7 +137,7 @@ export function printersView(onChanged: () => void): PrintersView {
         btn("Remove", { cls: "sm danger", icon: "trash", aria: "Remove " + p.name, onClick: () => remove(p) }),
       ),
       t ? h("div", { class: "testres " + (t.ok === null ? "run" : t.ok ? "ok" : "bad"), role: "status", text: t.ok === null ? "Connecting… (up to 40 s)" : (t.ok ? "Connected — " : "Failed — ") + t.detail }) : null,
-      // Only when the automatic setup isn't already showing the bridge state.
+      // Only when the setup banner isn't already showing the bridge state.
       p.type === "bambu" && state.diagnostics?.bridge && !state.diagnostics.bridge.reachable && (!state.setup?.bridge || state.setup.bridge.status === "ok")
         ? h("div", { class: "pbanner" }, bridgeBanner(state.diagnostics.bridge, () => loadDiagnostics().then(render)))
         : null,

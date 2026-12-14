@@ -176,7 +176,7 @@ export function profilesView(): ProfilesView {
     }
     if (!vendors.length) {
       count.textContent = "";
-      list.appendChild(h("div", { class: "empty small" }, h("p", { text: "No OrcaSlicer profiles on this host yet — Print Farm installs them automatically." })));
+      list.appendChild(h("div", { class: "empty small" }, h("p", { text: "No OrcaSlicer profiles on this host yet — install OrcaSlicer with App Manager (app orca-slicer)." })));
       return;
     }
     const shown = query.trim() ? items.filter((x) => matchesQuery(x.name, query)) : items;

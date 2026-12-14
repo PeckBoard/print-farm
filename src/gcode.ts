@@ -94,13 +94,32 @@ const PLATE_KEY: Record<string, string> = {
   "Textured Cool Plate": "textured_cool_plate_temp",
 };
 
-/// The awk filter that cuts a (possibly 20+ MB) G-code down to what
-/// parseEffective reads: heater commands up to the third layer change and
+/// `grep -E` patterns that cut a (possibly 20+ MB) G-code down to what
+/// parseEffective reads (programs cannot be piped, so two greps):
+/// layer changes and heater commands (the first EFFECTIVE_LAYER_LINES
+/// matches; `effectiveLines` keeps those before the third layer change), and
 /// the config-block lines it needs.
-export const EFFECTIVE_AWK =
-  '/^;[ ]?(LAYER_CHANGE|CHANGE_LAYER)/ { n++; if (n <= 3) print; next } ' +
-  '/^M1(04|09|40|90) / { if (n < 3) print; next } ' +
-  '/^; (curr_bed_type|brim_width|brim_type|nozzle_temperature|nozzle_temperature_initial_layer|[a-z_]*plate_temp|[a-z_]*plate_temp_initial_layer|print_settings_id|filament_settings_id|printer_settings_id) = / { print }';
+export const EFFECTIVE_LAYER_RE = "^(;[ ]?(LAYER_CHANGE|CHANGE_LAYER)|M1(04|09|40|90) )";
+export const EFFECTIVE_LAYER_LINES = 400;
+export const EFFECTIVE_CONFIG_RE =
+  "^; (curr_bed_type|brim_width|brim_type|nozzle_temperature|nozzle_temperature_initial_layer|[a-z_]*plate_temp|[a-z_]*plate_temp_initial_layer|print_settings_id|filament_settings_id|printer_settings_id) = ";
+
+/// The old awk filter's output from the two greps' output: layer changes up
+/// to the third, heater commands before it, then the config lines. Pure — tested.
+export function effectiveLines(layerOut: string, configOut: string): string {
+  const keep: string[] = [];
+  let n = 0;
+  for (const line of layerOut.split("\n")) {
+    if (/^;[ ]?(LAYER_CHANGE|CHANGE_LAYER)/.test(line)) {
+      n++;
+      if (n <= 3) keep.push(line);
+    } else if (/^M1(04|09|40|90) /.test(line)) {
+      if (n < 3) keep.push(line);
+    }
+  }
+  for (const line of configOut.split("\n")) if (line.trim()) keep.push(line);
+  return keep.join("\n");
+}
 
 function firstNum(v: string | undefined): number | null {
   if (v === undefined) return null;

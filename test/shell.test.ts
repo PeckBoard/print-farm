@@ -1,39 +1,25 @@
-// Runs the plugin's real shell scripts (storage I/O, profile scan, the
-// detached slice job) by backing the host functions with child_process and an
-// in-memory store. Uses a fake `orca-slicer` that writes Orca-style output.
+// Runs the plugin's real file and program paths (storage I/O through the path
+// functions and `dd`, the profile scan, a queued slice run by the schedule,
+// the curl transport) against test/realHost.ts: host functions backed by
+// node's fs / child_process with the manifest's programs and path prefixes
+// enforced. A fake `orca-slicer` writes Orca-style output.
 
-import { describe, it, expect, vi, beforeAll } from "vitest";
-import { spawnSync } from "node:child_process";
+import { describe, it, expect, beforeAll } from "vitest";
 import { mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-
-const ROOT = resolve(__dirname, ".tmp-shell");
-const settings: Record<string, string> = {};
-const store = new Map<string, unknown>();
-
-vi.mock("../src/host", () => ({
-  getSetting: (k: string) => settings[k] ?? null,
-  storePut: (c: string, k: string, v: unknown) => void store.set(`${c}/${k}`, JSON.parse(JSON.stringify(v))),
-  storeGet: (c: string, k: string) => store.get(`${c}/${k}`) ?? null,
-  storeDelete: (c: string, k: string) => void store.delete(`${c}/${k}`),
-  storePutIfAbsent: (c: string, k: string, v: unknown) =>
-    store.has(`${c}/${k}`) ? false : (store.set(`${c}/${k}`, JSON.parse(JSON.stringify(v))), true),
-  storeList: (c: string) =>
-    [...store.entries()].filter(([k]) => k.startsWith(c + "/")).map(([k, value]) => ({ key: k.slice(c.length + 1), value })),
-  execAny: (command: string, args: string[], timeout?: number) => {
-    const r = spawnSync(command, args, { encoding: "utf8", timeout: (timeout ?? 120) * 1000, maxBuffer: 4 << 20 });
-    return { exit_code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", stdout_truncated: false, stderr_truncated: false, timed_out: false };
-  },
-  httpRequest: () => {
-    throw new Error("no http in shell tests");
-  },
-}));
-
-import { storageDir, newFileRecord, putFile, uploadChunk, readB64 } from "../src/storage";
-import { detectRoots, listVendors, scanProfiles, resolveProfile } from "../src/profiles";
-import { startSlice, pollSlice } from "../src/slice";
+import { installRealHost, RealHost } from "./realHost";
+import { storageDir, invalidateStorageDir, newFileRecord, putFile, uploadChunk, readB64, StorageError, headTail } from "../src/storage";
+import { detectRoots, listVendors, scanProfiles, resolveProfile, invalidateRoots } from "../src/profiles";
+import { startSlice, pollSlice, runSliceJobs, invalidateOrca } from "../src/slice";
 import { bytesToBase64, base64ToBytes } from "../src/b64";
 import { defaultTransport } from "../src/transport";
+
+const ROOT = resolve(__dirname, ".tmp-shell", "main");
+const HOME = join(ROOT, "home");
+const BIN = join(ROOT, "bin");
+const STORE = join(HOME, ".local/share/peckboard-print-farm");
+const PROF = join(HOME, ".config/OrcaSlicer/system");
+let host: RealHost;
 
 function writeJson(path: string, v: unknown) {
   mkdirSync(join(path, ".."), { recursive: true });
@@ -42,44 +28,46 @@ function writeJson(path: string, v: unknown) {
 
 beforeAll(() => {
   rmSync(ROOT, { recursive: true, force: true });
-  mkdirSync(ROOT, { recursive: true });
-  settings.storage_dir = join(ROOT, "store");
-  const prof = join(ROOT, "profiles");
-  settings.orca_profiles_dir = prof;
-  settings.orca_headless = "never";
+  mkdirSync(STORE, { recursive: true });
+  mkdirSync(BIN, { recursive: true });
   // A tiny vendor tree with an inherits chain per kind.
-  mkdirSync(prof, { recursive: true });
-  writeFileSync(join(prof, "Acme.json"), "{}");
-  writeJson(join(prof, "Acme/machine/fdm_machine_common.json"), { type: "machine", name: "fdm_machine_common", instantiation: "false", nozzle_diameter: ["0.4"], gcode_flavor: "marlin" });
+  mkdirSync(PROF, { recursive: true });
+  writeFileSync(join(PROF, "Acme.json"), "{}");
+  writeJson(join(PROF, "Acme/machine/fdm_machine_common.json"), { type: "machine", name: "fdm_machine_common", instantiation: "false", nozzle_diameter: ["0.4"], gcode_flavor: "marlin" });
   // Same base name under other vendors, with different values.
   for (const v of ["Aardvark", "Mango", "Zebra"]) {
-    writeJson(join(prof, `${v}/machine/fdm_machine_common.json`), { type: "machine", name: "fdm_machine_common", instantiation: "false", gcode_flavor: "klipper" });
+    writeJson(join(PROF, `${v}/machine/fdm_machine_common.json`), { type: "machine", name: "fdm_machine_common", instantiation: "false", gcode_flavor: "klipper" });
   }
-  writeJson(join(prof, "Acme/machine/Acme One 0.4 nozzle.json"), { type: "machine", name: "Acme One 0.4 nozzle", inherits: "fdm_machine_common", instantiation: "true", printer_model: "Acme One" });
-  writeJson(join(prof, "Acme/machine/Acme One.json"), { type: "machine_model", name: "Acme One" });
-  writeJson(join(prof, "Acme/process/0.20mm Standard @Acme.json"), { type: "process", name: "0.20mm Standard @Acme", instantiation: "true", layer_height: "0.2" });
-  writeJson(join(prof, "Acme/filament/base/fdm_filament_pla.json"), { type: "filament", name: "fdm_filament_pla", instantiation: "false", nozzle_temperature: ["210"] });
-  writeJson(join(prof, "Acme/filament/Acme PLA.json"), { type: "filament", name: "Acme PLA", inherits: "fdm_filament_pla", instantiation: "true" });
-  // Fake orca-slicer: checks its args, writes plate_1.gcode with Orca comments.
-  const fake = join(ROOT, "fake-orca");
+  writeJson(join(PROF, "Acme/machine/Acme One 0.4 nozzle.json"), { type: "machine", name: "Acme One 0.4 nozzle", inherits: "fdm_machine_common", instantiation: "true", printer_model: "Acme One" });
+  writeJson(join(PROF, "Acme/machine/Acme One.json"), { type: "machine_model", name: "Acme One" });
+  writeJson(join(PROF, "Acme/process/0.20mm Standard @Acme.json"), { type: "process", name: "0.20mm Standard @Acme", instantiation: "true", layer_height: "0.2" });
+  writeJson(join(PROF, "Acme/filament/base/fdm_filament_pla.json"), { type: "filament", name: "fdm_filament_pla", instantiation: "false", nozzle_temperature: ["210"] });
+  writeJson(join(PROF, "Acme/filament/Acme PLA.json"), { type: "filament", name: "Acme PLA", inherits: "fdm_filament_pla", instantiation: "true" });
+  // Fake orca-slicer: --help answers; a slice checks its args and writes
+  // plate_1.gcode with Orca comments and heater commands.
+  const fake = join(BIN, "orca-slicer");
   writeFileSync(
     fake,
     `#!/bin/sh
+[ "$1" = --help ] && { echo "OrcaSlicer-test: Usage"; exit 0; }
 out=""; prev=""
 for a in "$@"; do [ "$prev" = --outputdir ] && out=$a; prev=$a; done
 [ -n "$out" ] || { echo "no outputdir" >&2; exit 2; }
 grep -q '"nozzle_diameter"' "$(dirname "$out")/printer.json" || { echo "printer.json not flattened" >&2; exit 3; }
-printf '; total estimated time: 1h 2m 3s\\nG28\\n; filament used [g] = 12.5\\n; total layers count = 99\\n' > "$out/plate_1.gcode"
+printf '; total estimated time: 1h 2m 3s\\nM140 S60\\nM104 S215\\nG28\\n;LAYER_CHANGE\\nG1 X1\\n;LAYER_CHANGE\\nM104 S205\\nM140 S55\\n;LAYER_CHANGE\\n; filament used [g] = 12.5\\n; total layers count = 99\\n; curr_bed_type = "Textured PEI Plate"\\n; printer_settings_id = "Acme One 0.4 nozzle"\\n' > "$out/plate_1.gcode"
 echo "sliced"
 `,
   );
   chmodSync(fake, 0o755);
-  settings.orca_path = fake;
+  host = installRealHost({ home: HOME, binDirs: [BIN], settings: {} });
+  invalidateStorageDir();
+  invalidateRoots();
+  invalidateOrca();
 });
 
-describe("storage scripts", () => {
+describe("storage", () => {
   it("writes chunked base64 and reads ranges back byte-exact", () => {
-    expect(storageDir()).toBe(join(ROOT, "store"));
+    expect(storageDir()).toBe(STORE);
     const bytes = Array.from({ length: 300_000 }, (_, i) => (i * 7) & 0xff);
     const rec = newFileRecord("part.stl", "upload");
     putFile(rec);
@@ -91,17 +79,44 @@ describe("storage scripts", () => {
     const r = readB64(b.path, 199_990, 20);
     expect(r.size).toBe(300_000);
     expect(base64ToBytes(r.data_base64)).toEqual(bytes.slice(199_990, 200_010));
+    const whole = readB64(b.path, 0, 768 * 1024);
+    expect(base64ToBytes(whole.data_base64)).toEqual(bytes);
+    // the ranged read cut a temp file and removed it again
+    expect(host.calls.some((c) => c.fn === "exec" && c.input.command === "dd")).toBe(true);
+    expect(readFileSync(b.path).length).toBe(300_000);
+  });
+
+  it("reads G-code head and tail with head / tail", () => {
+    const rec = newFileRecord("x.gcode", "upload");
+    const g = uploadChunk(rec, 0, bytesToBase64([...Buffer.from("; HEAD\n" + "G1 X1\n".repeat(50) + "; TAIL\n")]), true);
+    const t = headTail(g.path, 16);
+    expect(t.startsWith("; HEAD")).toBe(true);
+    expect(t).toContain("; ---PF-TAIL---");
+    expect(t.trim().endsWith("; TAIL")).toBe(true);
+  });
+
+  it("explains a storage dir that does not exist", () => {
+    host.settings.storage_dir = join(HOME, ".local/share/peckboard-print-farm/missing");
+    invalidateStorageDir();
+    try {
+      expect(() => storageDir()).toThrow(StorageError);
+      expect(() => storageDir()).toThrow(/does not exist\. Create it once/);
+    } finally {
+      delete host.settings.storage_dir;
+      invalidateStorageDir();
+    }
   });
 });
 
 describe("profile scan + resolve", () => {
   it("lists vendors and instantiable presets, resolving inherits from disk", () => {
     const roots = detectRoots();
-    expect(roots[0]).toEqual({ kind: "system", path: join(ROOT, "profiles") });
-    expect(listVendors([roots[0]])).toEqual(["Aardvark", "Acme", "Mango", "Zebra"]);
-    const printers = scanProfiles([roots[0]], "Acme", "printer", true);
+    const sys = roots.find((r) => r.kind === "system" && r.path === PROF)!;
+    expect(sys).toBeTruthy();
+    expect(listVendors([sys])).toEqual(["Aardvark", "Acme", "Mango", "Zebra"]);
+    const printers = scanProfiles([sys], "Acme", "printer", true);
     expect(printers.map((p) => p.name).sort()).toEqual(["Acme One 0.4 nozzle", "fdm_machine_common"]); // machine_model filtered
-    const fil = scanProfiles([roots[0]], "Acme", "filament", true);
+    const fil = scanProfiles([sys], "Acme", "filament", true);
     expect(fil.find((f) => f.name === "Acme PLA")).toMatchObject({ inherits: "fdm_filament_pla", instantiable: true });
     const r = resolveProfile("Acme PLA", "filament", "Acme");
     expect(r.profile).toMatchObject({ name: "Acme PLA", nozzle_temperature: ["210"], type: "filament" });
@@ -115,7 +130,7 @@ describe("profile scan + resolve", () => {
 });
 
 describe("slice job", () => {
-  it("launches detached, then registers the G-code with estimates", async () => {
+  it("queues, runs from the schedule, then registers the G-code with estimates and effective settings", () => {
     const model = newFileRecord("cube.stl", "upload");
     putFile(model);
     const m = uploadChunk(model, 0, bytesToBase64([1, 2, 3]), true);
@@ -126,28 +141,68 @@ describe("slice job", () => {
       process_profile: "0.20mm Standard @Acme",
       vendor: "Acme",
     });
-    expect(job).toMatchObject({ status: "running", target: "gcode" });
-    expect(job.pid).toBeGreaterThan(0);
-    let cur = job;
-    for (let i = 0; i < 50 && cur.status === "running"; i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      cur = pollSlice(job.id);
-    }
+    expect(job).toMatchObject({ status: "running", phase: "queued", target: "gcode", pid: 0 });
+    expect(job.command[0]).toBe("orca-slicer");
+    expect(pollSlice(job.id).phase).toBe("queued");
+    const ran = runSliceJobs();
+    expect(ran?.id).toBe(job.id);
+    const cur = pollSlice(job.id);
     expect(cur.status, cur.error).toBe("succeeded");
+    expect(cur.phase).toBeUndefined();
     expect(cur.estimate).toMatchObject({ print_time_s: 3723, filament_g: 12.5, layers: 99 });
-    const out = store.get(`files/${cur.result_file_id}`) as any;
+    expect(cur.effective).toMatchObject({
+      source: "gcode",
+      bed_type: "Textured PEI Plate",
+      bed_temp_first_layer: 60,
+      nozzle_temp_first_layer: 215,
+      printer_preset: "Acme One 0.4 nozzle",
+    });
+    const out = host.store.get(`files/${cur.result_file_id}`) as any;
     expect(out).toMatchObject({ name: "cube.gcode", kind: "gcode", complete: true, source: "slice" });
     expect(readFileSync(out.path, "utf8")).toContain("G28");
+    // nothing left to run; the run lease was released
+    expect(runSliceJobs()).toBeNull();
+    expect(host.store.has(`slice_run/${job.id}`)).toBe(false);
+  });
+
+  it("fails a 0.x detached job instead of running it", () => {
+    host.store.set("slice_jobs/j900", { id: "j900", status: "running", pid: 4242, model_file_id: "f1", profiles: {}, target: "gcode", dir: "/x", command: ["sh"] });
+    runSliceJobs();
+    expect(pollSlice("j900")).toMatchObject({ status: "failed", error: expect.stringMatching(/1\.0 upgrade/) });
+  });
+
+  it("refuses orca_headless always and a non-program orca_path", () => {
+    const model = newFileRecord("c2.stl", "upload");
+    putFile(model);
+    const m = uploadChunk(model, 0, bytesToBase64([1]), true);
+    host.settings.orca_headless = "always";
+    expect(() => startSlice({ file_id: m.id, printer_profile: "Acme One 0.4 nozzle" })).toThrow(/xvfb-run cannot run/);
+    delete host.settings.orca_headless;
+    host.settings.orca_path = "/opt/Orca.AppImage";
+    invalidateOrca();
+    expect(() => startSlice({ file_id: m.id, printer_profile: "Acme One 0.4 nozzle" })).toThrow(/App Manager/);
+    delete host.settings.orca_path;
+    invalidateOrca();
   });
 });
-describe("curl wrapper", () => {
+
+describe("curl transport", () => {
   it("returns a binary body as base64 and surfaces curl failures", () => {
     const p = join(ROOT, "blob.bin");
     writeFileSync(p, Buffer.from([0xff, 0xd8, 0x00, 0x10, 0x80]));
     const r = defaultTransport.request({ method: "GET", url: "file://" + p, binaryResponse: true });
     expect(base64ToBytes(r.bodyBase64!)).toEqual([0xff, 0xd8, 0x00, 0x10, 0x80]);
-    expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:1/x", binaryResponse: true, timeoutSecs: 3 })).toThrow(
-      /failed/,
-    );
+    expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:1/x", binaryResponse: true, timeoutSecs: 3 })).toThrow(/failed/);
+  });
+
+  it("refuses a program the grant does not name", () => {
+    installRealHost({ home: HOME, binDirs: [BIN], programs: ["orca-slicer"] });
+    invalidateStorageDir();
+    try {
+      expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:1/x", binaryResponse: true })).toThrow(/program 'curl' is not granted/);
+    } finally {
+      host = installRealHost({ home: HOME, binDirs: [BIN] });
+      invalidateStorageDir();
+    }
   });
 });

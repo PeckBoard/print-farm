@@ -15,7 +15,9 @@ vi.mock("../src/host", () => ({
   storeList: (c: string) => [...store.entries()].filter(([k]) => k.startsWith(c + "/")).map(([k, value]) => ({ key: k, value })),
   storeDelete: (c: string, k: string) => void store.delete(`${c}/${k}`),
   getAnswer: () => ({ status: "answered", answer: "Start print" }),
-  execAny: () => ({ exit_code: 0, stdout: "", stderr: "" }),
+  storePutIfAbsent: (c: string, k: string, v: unknown) =>
+    store.has(`${c}/${k}`) ? false : (store.set(`${c}/${k}`, JSON.parse(JSON.stringify(v))), true),
+  run: () => ({ exit_code: 0, stdout: "", stderr: "" }),
 }));
 vi.mock("../src/drivers", () => ({ driverFor: () => fake }));
 
@@ -64,5 +66,16 @@ describe("print_start confirmation token", () => {
     const r = printStart({ print_id: "r18", confirmation_token: "pf-tok" }) as any;
     expect(r.print.status).toBe("started");
     expect(fake.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a second start while one holds the start lease, and releases it", () => {
+    queued();
+    store.set("print_start_locks/r18", Date.now());
+    expect(() => printStart({ print_id: "r18", confirmation_token: "pf-tok" })).toThrow(/already being started/);
+    expect(fake.start).not.toHaveBeenCalled();
+    store.delete("print_start_locks/r18");
+    printStart({ print_id: "r18", confirmation_token: "pf-tok" });
+    expect(fake.start).toHaveBeenCalledTimes(1);
+    expect(store.has("print_start_locks/r18")).toBe(false);
   });
 });

@@ -1,13 +1,21 @@
 // Plugin settings with their defaults applied (core returns null for unset).
 
-import { getSetting, execAny } from "./host";
+import { getSetting, readPath } from "./host";
 import { BridgeConfig } from "./drivers/bambu";
 
 export const DEFAULT_BRIDGE_URL = "http://127.0.0.1:7781";
 export const DEFAULT_ORCA_PATH = "orca-slicer";
 
+/// A setting as a trimmed string; "" when unset or when the operator's grant
+/// does not cover it (an ungranted `bridge_token` reads as unset, so the token
+/// file still works).
 function str(key: string): string {
-  const v = getSetting(key);
+  let v: unknown;
+  try {
+    v = getSetting(key);
+  } catch (_e) {
+    return "";
+  }
   return typeof v === "string" ? v.trim() : "";
 }
 
@@ -37,13 +45,23 @@ export function invalidateBridgeToken(): void {
   tokenFile = null;
 }
 
-/// `${XDG_CONFIG_HOME:-~/.config}/print-bridge/token`, or "" when absent.
-/// The token is never logged or returned to the UI.
+/// The token file print-bridge's install writes, read through the granted path
+/// prefix `~/.config/print-bridge` (capability `paths`, read). Before 1.0 the
+/// plugin read `${XDG_CONFIG_HOME:-~/.config}/…` with a shell; a custom
+/// XDG_CONFIG_HOME now needs the `bridge_token` setting.
+export const TOKEN_FILE = "~/.config/print-bridge/token";
+
+/// The token file's content, or "" when absent, unreadable or outside the
+/// grant. The token is never logged or returned to the UI.
 function readBridgeTokenFile(): string {
   const now = Date.now();
   if (tokenFile && now - tokenFile.at < TOKEN_FILE_TTL_MS) return tokenFile.value;
-  const r = execAny("sh", ["-c", 'f="${XDG_CONFIG_HOME:-$HOME/.config}/print-bridge/token"; [ -r "$f" ] && head -c 4096 "$f" || true'], 10);
-  const value = r.exit_code === 0 ? r.stdout.trim() : "";
+  let value = "";
+  try {
+    value = (readPath(TOKEN_FILE).content ?? "").slice(0, 4096).trim();
+  } catch (_e) {
+    value = "";
+  }
   tokenFile = { value, at: now };
   return value;
 }

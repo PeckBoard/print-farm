@@ -1,18 +1,24 @@
 // HTTP transport for the printer drivers. Two back ends behind one interface:
 //
-//   * host  — core's `peckboard_http_request`. No subprocess; used for plain
-//             JSON calls. Limits: string bodies only (request AND response,
-//             the response is lossy UTF-8), TLS always verified, no digest
-//             auth (we add Digest ourselves, see digest.ts), 5 MiB cap.
-//   * curl  — `peckboard_exec_any` running `curl`. Used whenever the request
-//             needs something the host function can't do: a body streamed
-//             from a file on disk, multipart upload, a binary response
-//             (snapshots — returned base64), or a self-signed TLS printer.
+//   * host  — core's brokered `http_request` (capability `http`). No
+//             subprocess; used for plain JSON calls. Limits: string bodies
+//             only (request AND response, the response is lossy UTF-8),
+//             TLS always verified, no digest auth (we add Digest ourselves,
+//             see digest.ts), 5 MiB cap.
+//   * curl  — the `curl` program (capability `exec`, with `exec-network`).
+//             Used whenever the request needs something the host function
+//             can't do: a body streamed from a file on disk, multipart
+//             upload, a binary response (snapshots), or a self-signed TLS
+//             printer. curl writes the body to a file in the storage tmp
+//             dir (program output is lossy UTF-8), which is read back with
+//             the path functions and removed.
 //
 // Drivers only see `Transport`; tests inject a fake.
 
-import { httpRequest, execAny } from "./host";
+import { httpRequest, run } from "./host";
 import { parseDigestChallenge, digestAuthorization } from "./digest";
+import { storageDir, readB64, removePath } from "./storage";
+import { base64ToUtf8 } from "./b64";
 
 export interface MultipartForm {
   /// Plain string fields (sent with curl --form-string: no @/< magic).
@@ -84,48 +90,56 @@ function safeFormFilename(name: string): string {
   return name.replace(/[;"\\\r\n]/g, "_");
 }
 
-// The wrapper runs curl with the body written to a temp file, then prints a
-// meta line followed by the body (raw, or base64 for binary). curl's own
-// exit code and the HTTP status are both reported so a network failure is
-// distinguishable from an HTTP error.
-const CURL_SCRIPT = [
-  'mode=$1; shift',
-  't=$(mktemp) || exit 90',
-  'meta=$(curl -o "$t" -w "%{http_code} %{content_type}" "$@" 2>"$t.err"); rc=$?',
-  'printf "PFMETA %s %s\\n" "$rc" "$meta"',
-  'if [ "$mode" = b64 ]; then base64 -w0 "$t"; else cat "$t"; fi',
-  'if [ "$rc" -ne 0 ]; then cat "$t.err" >&2; fi',
-  'rm -f "$t" "$t.err"',
-].join("\n");
+/// Parse the `-w` line curl prints (`PFMETA <status> <content type>`). Pure — tested.
+export function parseCurlMeta(stdout: string): { status: number; contentType?: string } {
+  const m = /PFMETA (\d{3})?[ \t]*([^\n]*)\s*$/.exec(stdout);
+  if (!m) throw new Error("unexpected curl output");
+  return { status: m[1] ? Number(m[1]) : 0, contentType: (m[2] || "").trim() || undefined };
+}
 
-/// Parse the wrapper's stdout. Pure — tested.
-export function parseCurlOutput(stdout: string, binary: boolean): { rc: number; res: HttpRes } {
-  const nl = stdout.indexOf("\n");
-  const head = nl < 0 ? stdout : stdout.slice(0, nl);
-  const rest = nl < 0 ? "" : stdout.slice(nl + 1);
-  const m = /^PFMETA (\d+) (\d{3})?\s*(.*)$/.exec(head);
-  if (!m) throw new Error("unexpected curl wrapper output");
-  const rc = Number(m[1]);
-  const status = m[2] ? Number(m[2]) : 0;
-  const contentType = (m[3] || "").trim() || undefined;
-  const headers: Record<string, string> = {};
-  if (contentType) headers["content-type"] = contentType;
-  const res: HttpRes = { status, headers, body: binary ? "" : rest, contentType };
-  if (binary) res.bodyBase64 = rest.trim();
-  return { rc, res };
+/// The whole file as base64, in read-sized pieces.
+function readAllB64(path: string): string {
+  let off = 0;
+  let out = "";
+  for (;;) {
+    const r = readB64(path, off, 768 * 1024);
+    out += r.data_base64;
+    off += Math.floor((r.data_base64.length * 3) / 4) - (r.data_base64.endsWith("==") ? 2 : r.data_base64.endsWith("=") ? 1 : 0);
+    if (!r.data_base64 || off >= r.size) return out;
+    if (off > 32 * 1024 * 1024) throw new Error("response larger than 32 MiB");
+  }
 }
 
 function curlRequest(req: HttpReq): HttpRes {
   const binary = !!req.binaryResponse;
   const timeout = Math.min((req.timeoutSecs ?? 30) + 15, 600);
-  const out = execAny("sh", ["-c", CURL_SCRIPT, "sh", binary ? "b64" : "text", ...curlArgs(req)], timeout);
-  if (out.timed_out) throw new Error(`request to ${redactUrl(req.url)} timed out`);
-  const { rc, res } = parseCurlOutput(out.stdout, binary);
-  if (rc !== 0) {
-    const msg = (out.stderr || "").trim().split("\n").pop() || `curl exit ${rc}`;
-    throw new Error(`request to ${redactUrl(req.url)} failed: ${msg}`);
+  const out = `${storageDir()}/tmp/curl-${crypto.randomUUID()}`;
+  try {
+    const r = run("curl", ["-o", out, "-w", "PFMETA %{http_code} %{content_type}", ...curlArgs(req)], timeout);
+    if (r.timed_out) throw new Error(`request to ${redactUrl(req.url)} timed out`);
+    if (r.exit_code !== 0) {
+      const msg = (r.stderr || "").trim().split("\n").pop() || `curl exit ${r.exit_code}`;
+      throw new Error(`request to ${redactUrl(req.url)} failed: ${msg}`);
+    }
+    const { status, contentType } = parseCurlMeta(r.stdout);
+    const headers: Record<string, string> = {};
+    if (contentType) headers["content-type"] = contentType;
+    let b64 = "";
+    try {
+      b64 = readAllB64(out);
+    } catch (_e) {
+      b64 = ""; // no body written (HEAD, 204)
+    }
+    const res: HttpRes = { status, headers, body: binary ? "" : base64ToUtf8(b64), contentType };
+    if (binary) res.bodyBase64 = b64;
+    return res;
+  } finally {
+    try {
+      removePath(out);
+    } catch (_e) {
+      /* best effort */
+    }
   }
-  return res;
 }
 
 function hostRequest(req: HttpReq): HttpRes {
@@ -169,9 +183,12 @@ export function pathOf(url: string): string {
   return m && m[1] ? m[1] : "/";
 }
 
+/// Hex of `bytes` random bytes from the host's CSPRNG (Digest `cnonce`).
 export function randomHex(bytes: number): string {
+  const a = new Uint8Array(bytes);
+  crypto.getRandomValues(a);
   let s = "";
-  for (let i = 0; i < bytes; i++) s += Math.floor(Math.random() * 256).toString(16).padStart(2, "0");
+  for (const b of a) s += b.toString(16).padStart(2, "0");
   return s;
 }
 

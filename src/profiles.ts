@@ -14,10 +14,14 @@
 // name the printer's and process's *system* preset, and only slices when the
 // process's `compatible_printers` lists that system name — see
 // cliSystemName and makeCliCompatible.
+//
+// No shell under the component runtime: roots are probed with `listPath`
+// (only the granted prefixes in manifest.json are reachable), profile fields
+// are pulled out with the `grep` program (per-file `readPath` as fallback),
+// and preset files are read with `readPath`.
 
-import { sh } from "./storage";
 import { orcaPath, orcaProfilesDir } from "./config";
-import { storeGet, storePut, storeDelete } from "./host";
+import { storeGet, storePut, storeDelete, listPath, readPath, run, PathEntry } from "./host";
 
 export type ProfileKind = "printer" | "filament" | "process";
 export const KIND_DIR: Record<ProfileKind, string> = { printer: "machine", filament: "filament", process: "process" };
@@ -200,21 +204,9 @@ export function parseWrapperExec(text: string, home: string): string | null {
   return null;
 }
 
-// $1 = configured command. Prints the resolved binary and, when it is a small
-// script, its text (so a wrapper's exec target can be followed).
-const BIN_PROBE = `
-o=$1
-b=$(command -v "$o" 2>/dev/null) || b=""
-if [ -z "$b" ] && [ "$o" = orca-slicer ] && [ -x "$HOME/.local/bin/orca-slicer" ]; then b="$HOME/.local/bin/orca-slicer"; fi
-printf 'home=%s\\n' "$HOME"
-[ -n "$b" ] || exit 0
-r=$(readlink -f "$b" 2>/dev/null) || r=$b
-printf 'bin=%s\\n' "$r"
-if [ -f "$r" ] && [ "$(wc -c < "$r")" -lt 4096 ] && [ "$(head -c 2 "$r")" = '#!' ]; then echo @@WRAPPER; cat "$r"; fi
-true
-`;
-
-/// Parse BIN_PROBE output into the binary and (for a wrapper) its target. Pure.
+/// Parse the old binary probe's output (`home=…`, `bin=…`, then `@@WRAPPER`
+/// and the wrapper's text) into the binary and (for a wrapper) its target.
+/// Kept for callers that probe a binary themselves. Pure.
 export function parseBinProbe(out: string): { bin: string; target: string } {
   const at = out.indexOf("@@WRAPPER\n");
   const head = at >= 0 ? out.slice(0, at) : out;
@@ -227,41 +219,52 @@ export function parseBinProbe(out: string): { bin: string; target: string } {
   return { bin: kv.bin ?? "", target };
 }
 
-// $1 = explicit roots, $2 = the resolved binary, $3 = a wrapper's exec target.
-const ROOTS_SCRIPT = `
-explicit=$1
-emit() { [ -d "$2" ] && printf '%s\\t%s\\n' "$1" "$(cd "$2" && pwd -P)"; }
-if [ -n "$explicit" ]; then
-  old=$IFS; IFS=:; for d in $explicit; do emit system "$d"; done; IFS=$old
-fi
-for b in "$2" "$3"; do
-  [ -n "$b" ] || continue
-  b=$(readlink -f "$b" 2>/dev/null) || continue
-  bd=$(dirname "$b")
-  emit system "$bd/resources/profiles"; emit system "$bd/../resources/profiles"
-  emit system "$bd/../share/OrcaSlicer/resources/profiles"; emit system "$bd/usr/share/OrcaSlicer/resources/profiles"
-done
-for d in "$HOME/.local/share/orca-slicer/resources/profiles" "$HOME/.local/share/orca-slicer/usr/share/OrcaSlicer/resources/profiles" \\
-  "$HOME/Applications/squashfs-root/resources/profiles" \\
-  /usr/share/OrcaSlicer/resources/profiles /usr/local/share/OrcaSlicer/resources/profiles \\
-  /opt/OrcaSlicer/resources/profiles /opt/orca-slicer/resources/profiles /app/share/OrcaSlicer/resources/profiles \\
-  /var/lib/flatpak/app/com.orcaslicer.OrcaSlicer/current/active/files/share/OrcaSlicer/resources/profiles \\
-  "$HOME/.local/share/flatpak/app/com.orcaslicer.OrcaSlicer/current/active/files/share/OrcaSlicer/resources/profiles" \\
-  /var/lib/flatpak/app/io.github.softfever.OrcaSlicer/current/active/files/share/OrcaSlicer/resources/profiles \\
-  "$HOME/.local/share/flatpak/app/io.github.softfever.OrcaSlicer/current/active/files/share/OrcaSlicer/resources/profiles" \\
-  "$HOME/.config/OrcaSlicer/system" "$HOME/.var/app/com.orcaslicer.OrcaSlicer/config/OrcaSlicer/system" \\
-  "$HOME/.var/app/io.github.softfever.OrcaSlicer/config/OrcaSlicer/system"; do
-  emit system "$d"
-done
-for d in "$HOME/.config/OrcaSlicer/user" "$HOME/.var/app/com.orcaslicer.OrcaSlicer/config/OrcaSlicer/user" \\
-  "$HOME/.var/app/io.github.softfever.OrcaSlicer/config/OrcaSlicer/user"; do
-  emit user "$d"
-done
-true
-`;
+const FLATPAK_IDS = ["com.orcaslicer.OrcaSlicer", "io.github.softfever.OrcaSlicer"];
 
-// Detection runs a few execs; status polls and tool calls hit it often, and
-// an install finishing calls invalidateRoots().
+/// Every place a profile root may live, in priority order: the explicit
+/// `orca_profiles_dir` setting (colon-separated), the bundled resources of
+/// the known install locations, Orca's per-user `system` copy, then the user
+/// preset dirs. Each lies under a path prefix the manifest requests (a probe
+/// outside the grant is refused and audited). Binary-relative roots of other
+/// install locations are not probed (no shell to resolve the binary). Pure.
+export function rootCandidates(explicit: string): ProfileRoot[] {
+  const out: ProfileRoot[] = [];
+  for (const d of explicit.split(":")) if (d.trim()) out.push({ kind: "system", path: d.trim() });
+  const sys = [
+    "~/.local/share/orca-slicer/resources/profiles",
+    "~/.local/share/orca-slicer/usr/share/OrcaSlicer/resources/profiles",
+    "~/Applications/squashfs-root/resources/profiles",
+    "/usr/share/OrcaSlicer/resources/profiles",
+    "/usr/local/share/OrcaSlicer/resources/profiles",
+    "/opt/OrcaSlicer/resources/profiles",
+    "/opt/orca-slicer/resources/profiles",
+  ];
+  for (const id of FLATPAK_IDS) {
+    sys.push(`/var/lib/flatpak/app/${id}/current/active/files/share/OrcaSlicer/resources/profiles`);
+    sys.push(`~/.local/share/flatpak/app/${id}/current/active/files/share/OrcaSlicer/resources/profiles`);
+  }
+  sys.push("~/.config/OrcaSlicer/system", ...FLATPAK_IDS.map((id) => `~/.var/app/${id}/config/OrcaSlicer/system`));
+  for (const p of sys) out.push({ kind: "system", path: p });
+  for (const p of ["~/.config/OrcaSlicer/user", ...FLATPAK_IDS.map((id) => `~/.var/app/${id}/config/OrcaSlicer/user`)]) {
+    out.push({ kind: "user", path: p });
+  }
+  return out;
+}
+
+/// A directory's listing, or null when it is missing, not a directory, or
+/// outside the granted prefixes.
+function tryList(path: string, recursive = false): { path: string; entries: PathEntry[]; truncated: boolean } | null {
+  try {
+    return listPath(path, recursive);
+  } catch (_e) {
+    return null;
+  }
+}
+
+const isDirLike = (e: PathEntry) => e.kind === "dir" || e.kind === "symlink";
+
+// Detection lists a dozen paths; status polls and tool calls hit it often,
+// and code that adds a root (a user preset dir) calls invalidateRoots().
 const ROOTS_TTL_MS = 20_000;
 let rootsMemo: { key: string; at: number; roots: ProfileRoot[] } | null = null;
 
@@ -273,8 +276,14 @@ export function detectRoots(): ProfileRoot[] {
   const key = orcaProfilesDir() + "\n" + orcaPath();
   const now = Date.now();
   if (rootsMemo && rootsMemo.key === key && now - rootsMemo.at < ROOTS_TTL_MS) return rootsMemo.roots;
-  const { bin, target } = parseBinProbe(sh(BIN_PROBE, [orcaPath()], 30));
-  const roots = parseRoots(sh(ROOTS_SCRIPT, [orcaProfilesDir(), bin, target], 30));
+  const seen = new Set<string>();
+  const roots: ProfileRoot[] = [];
+  for (const c of rootCandidates(orcaProfilesDir())) {
+    const l = tryList(c.path);
+    if (!l || seen.has(l.path)) continue;
+    seen.add(l.path);
+    roots.push({ kind: c.kind, path: l.path });
+  }
   rootsMemo = { key, at: now, roots };
   return roots;
 }
@@ -284,56 +293,138 @@ export function rootsSig(roots: ProfileRoot[]): string {
   return roots.map((r) => r.path).join(":");
 }
 
-// ── scanning ────────────────────────────────────────────────────────────────
+// ── scanning ────────────────────────────────────────────────────────────────────────
 
-// awk pulls the top-level type/name/inherits/instantiation string fields out
-// of each (pretty-printed) profile JSON; one TSV line per file.
-const AWK = `
-function emit() { if (p != "") printf "%s\\t%s\\t%s\\t%s\\t%s\\n", p, t, n, h, s }
-FNR == 1 { emit(); p = FILENAME; t = ""; n = ""; h = ""; s = "" }
-/^[ \\t]*"(type|name|inherits|instantiation)"[ \\t]*:[ \\t]*"/ {
-  line = $0; sub(/^[ \\t]*"/, "", line); k = line; sub(/".*/, "", k)
-  v = line; sub(/^[^:]*:[ \\t]*"/, "", v); sub(/".*$/, "", v)
-  if (k == "type" && t == "") t = v
-  else if (k == "name" && n == "") n = v
-  else if (k == "inherits" && h == "") h = v
-  else if (k == "instantiation" && s == "") s = v
+// A top-level type/name/inherits/instantiation string field of a
+// (pretty-printed) profile JSON line. Same pattern for grep -E (the tab is a
+// literal tab character in argv) and for the TS fallback.
+const FIELD_PATTERN = '^[ \t]*"(type|name|inherits|instantiation)"[ \t]*:[ \t]*"';
+const FIELD_RE = new RegExp(FIELD_PATTERN);
+
+interface Fields {
+  type: string;
+  name: string;
+  inherits: string;
+  instantiation: string;
 }
-END { emit() }
-`;
+
+/// Fold one line into a file's fields: the first non-empty value of each key
+/// wins (the old AWK's semantics). Pure.
+function foldField(f: Fields, line: string): void {
+  const m = FIELD_RE.exec(line);
+  if (!m) return;
+  const k = m[1] as keyof Fields;
+  const v = line.replace(/^[^:]*:[ \t]*"/, "").replace(/"[\s\S]*$/, "");
+  if (f[k] === "") f[k] = v;
+}
+
+const tsvLine = (path: string, f: Fields) => `${path}\t${f.type}\t${f.name}\t${f.inherits}\t${f.instantiation}`;
+
+/// A profile file's text → one scan TSV line (path, type, name, inherits,
+/// instantiation), as the old AWK printed it. Pure.
+export function scanText(path: string, text: string): string {
+  const f: Fields = { type: "", name: "", inherits: "", instantiation: "" };
+  for (const line of text.split("\n")) foldField(f, line);
+  return tsvLine(path, f);
+}
+
+/// `grep -H -Z` output (`<file>\0<line>` per match) → scan TSV, one line per
+/// file in first-seen order. Pure.
+export function parseGrepFields(out: string): string {
+  const files = new Map<string, Fields>();
+  for (const line of out.split("\n")) {
+    const z = line.indexOf("\0");
+    if (z <= 0) continue;
+    const path = line.slice(0, z);
+    let f = files.get(path);
+    if (!f) files.set(path, (f = { type: "", name: "", inherits: "", instantiation: "" }));
+    foldField(f, line.slice(z + 1));
+  }
+  return [...files.entries()].map(([p, f]) => tsvLine(p, f)).join("\n");
+}
+
+const GREP_ARGS = ["-a", "-H", "-Z", "-E", "--include=*.json", "-e", FIELD_PATTERN];
+const GREP_BATCH = 200;
+
+/// grep's output, or null when it could not give a complete answer
+/// (not runnable, timed out, output truncated, or failed with nothing).
+function grepFields(args: string[], timeoutSecs: number): string | null {
+  try {
+    const r = run("grep", [...GREP_ARGS, ...args], timeoutSecs);
+    if (r.timed_out || r.stdout_truncated) return null;
+    if (r.exit_code === 0 || r.exit_code === 1) return r.stdout;
+    return r.stdout ? r.stdout : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/// Scan TSV for every `*.json` under `dir` (absolute paths). One recursive
+/// grep; when its output is cut, grep the listed files in batches; a batch
+/// that still fails is read file by file.
+function scanDir(dir: string): string {
+  const all = grepFields(["-r", "--", dir], 120);
+  if (all !== null) return parseGrepFields(all);
+  const l = tryList(dir, true);
+  if (!l) return "";
+  const files = l.entries.filter((e) => e.kind === "file" && e.name.endsWith(".json")).map((e) => `${l.path}/${e.name}`);
+  const lines: string[] = [];
+  for (let i = 0; i < files.length; i += GREP_BATCH) {
+    const batch = files.slice(i, i + GREP_BATCH);
+    const out = grepFields(["--", ...batch], 60);
+    if (out !== null) {
+      const tsv = parseGrepFields(out);
+      if (tsv) lines.push(tsv);
+      continue;
+    }
+    for (const f of batch) {
+      try {
+        lines.push(scanText(f, readPath(f).content ?? ""));
+      } catch (_e) {
+        // unreadable file: skipped, as the old `find -exec awk` did
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+/// Is `abs` (under `root`) inside a `<kind dir>` directory at any depth?
+const underKindDir = (abs: string, root: string, kind: ProfileKind) => abs.slice(root.length).includes(`/${KIND_DIR[kind]}/`);
 
 /// Vendors present in the system roots (dirs holding machine/filament/process).
 export function listVendors(roots: ProfileRoot[]): string[] {
   const vendors = new Set<string>();
-  for (const r of roots.filter((x) => x.kind === "system")) {
-    const out = sh(
-      'cd "$1" && for d in */; do d=${d%/}; [ -d "$d/machine" ] || [ -d "$d/filament" ] || [ -d "$d/process" ] && echo "$d"; done; true',
-      [r.path],
-      30,
-    );
-    for (const v of out.split("\n")) if (v.trim()) vendors.add(v.trim());
-  }
+  for (const r of roots.filter((x) => x.kind === "system")) for (const v of vendorDirs(r.path)) vendors.add(v);
   const list = [...vendors].sort((a, b) => a.localeCompare(b));
   if (roots.some((r) => r.kind === "user")) list.unshift("User");
   return list;
 }
 
+/// The vendor dirs of one system root, sorted.
+function vendorDirs(root: string): string[] {
+  const l = tryList(root);
+  if (!l) return [];
+  const out: string[] = [];
+  for (const e of l.entries) {
+    if (!isDirLike(e) || e.name.startsWith(".")) continue;
+    const sub = tryList(`${l.path}/${e.name}`);
+    if (sub?.entries.some((s) => isDirLike(s) && (s.name === "machine" || s.name === "filament" || s.name === "process"))) out.push(e.name);
+  }
+  return out.sort();
+}
+
 function scanSystem(root: string, vendor: string, kind: ProfileKind): ProfileEntry[] {
-  const out = sh(
-    'cd "$1" && [ -d "$2/$3" ] || exit 0; find "$2/$3" -type f -name "*.json" -exec awk "$4" {} +',
-    [root, vendor, KIND_DIR[kind], AWK],
-    120,
-  );
-  return parseScan(out, root, vendor, "system");
+  const dir = `${root}/${vendor}/${KIND_DIR[kind]}`;
+  if (!tryList(dir)) return [];
+  return parseScan(scanDir(dir), root, vendor, "system");
 }
 
 function scanUser(root: string, kind: ProfileKind): ProfileEntry[] {
-  const out = sh(
-    'cd "$1" && find . -path "*/$2/*" -type f -name "*.json" -exec awk "$3" {} + ; true',
-    [root, KIND_DIR[kind], AWK],
-    60,
-  );
-  return parseScan(out, root, "User", "user");
+  const tsv = scanDir(root)
+    .split("\n")
+    .filter((line) => underKindDir(line.split("\t")[0], root, kind))
+    .join("\n");
+  return parseScan(tsv, root, "User", "user");
 }
 
 const INDEX = "profile_index";
@@ -386,7 +477,15 @@ export function listMachineFiles(roots: ProfileRoot[]): { vendor: string; name: 
   const seen = new Set<string>();
   const out: { vendor: string; name: string }[] = [];
   for (const r of roots.filter((x) => x.kind === "system")) {
-    const files = parseMachineFiles(sh('cd "$1" && for f in */machine/*.json; do [ -f "$f" ] && echo "$f"; done; true', [r.path], 60));
+    const lines: string[] = [];
+    for (const v of tryList(r.path)?.entries ?? []) {
+      if (!isDirLike(v) || v.name.startsWith(".")) continue;
+      const m = tryList(`${r.path}/${v.name}/machine`);
+      for (const e of m?.entries ?? []) {
+        if ((e.kind === "file" || e.kind === "symlink") && !e.name.startsWith(".") && e.name.endsWith(".json")) lines.push(`${v.name}/machine/${e.name}`);
+      }
+    }
+    const files = parseMachineFiles(lines.sort().join("\n"));
     const vendors = new Set(files.map((f) => f.vendor));
     for (const f of files) if (!seen.has(f.vendor)) out.push(f);
     vendors.forEach((v) => seen.add(v));
@@ -395,28 +494,42 @@ export function listMachineFiles(roots: ProfileRoot[]): { vendor: string; name: 
 }
 
 export function readJson(path: string): Record<string, unknown> {
-  const text = sh('cat -- "$1"', [path], 30);
+  const r = readPath(path, "utf8");
+  if (r.truncated) throw new Error(`profile ${path} is too large to read (over 1 MiB)`);
   try {
-    return JSON.parse(text);
+    return JSON.parse(r.content ?? "");
   } catch (_e) {
     throw new Error(`profile ${path} is not valid JSON`);
   }
 }
 
-/// Find a preset file by name anywhere in the system roots (slow path for a
-/// parent we didn't find in the likely vendors).
+/// Find a preset file by name anywhere in the roots (slow path for a parent
+/// we didn't find in the likely vendors).
 export function grepByName(roots: ProfileRoot[], name: string, kind: ProfileKind): ProfileEntry | null {
   for (const r of roots) {
-    const out = sh(
-      'cd "$1" && grep -rlF --include="*.json" -- "\\"$2\\"" . 2>/dev/null | while read -r f; do ' +
-        'case "$f" in */$3/*) awk "$4" "$f";; esac; done; true',
-      [r.path, name, KIND_DIR[kind], AWK],
-      120,
-    );
-    const hit = parseScan(out, r.path, "?", r.kind).find((e) => e.name === name);
-    if (hit) {
-      hit.vendor = r.kind === "user" ? "User" : hit.path.slice(r.path.length + 1).split("/")[0];
-      return hit;
+    let out: string;
+    try {
+      const res = run("grep", ["-rlZF", "--include=*.json", "-e", `"${name}"`, "--", r.path], 120);
+      // exit 1 = no match; 2 = some file unreadable (matches still listed)
+      if (res.timed_out) continue;
+      out = res.stdout;
+    } catch (_e) {
+      continue;
+    }
+    for (const file of out.split("\0")) {
+      const f = file.replace(/^\n+|\n+$/g, "");
+      if (!f || !underKindDir(f, r.path, kind)) continue;
+      let text: string;
+      try {
+        text = readPath(f).content ?? "";
+      } catch (_e) {
+        continue;
+      }
+      const hit = parseScan(scanText(f, text), r.path, "?", r.kind).find((e) => e.name === name);
+      if (hit) {
+        hit.vendor = r.kind === "user" ? "User" : hit.path.slice(r.path.length + 1).split("/")[0];
+        return hit;
+      }
     }
   }
   return null;
@@ -426,7 +539,9 @@ export function grepByName(roots: ProfileRoot[], name: string, kind: ProfileKind
 /// (the UI passes the vendor the user picked the preset from).
 export function resolveProfile(name: string, kind: ProfileKind, vendor?: string): { profile: Record<string, unknown>; vendor: string } {
   const roots = detectRoots();
-  if (!roots.length) throw new Error("no OrcaSlicer profiles on this host yet (Print Farm installs them automatically)");
+  if (!roots.length) {
+    throw new Error("no OrcaSlicer profiles on this host yet: install OrcaSlicer with App Manager (catalog app `orca-slicer`)");
+  }
   const search: string[] = [];
   if (vendor) search.push(vendor);
   search.push("User");

@@ -65,7 +65,7 @@ const farm = farmView(
     renderSummary();
   },
 );
-// Setup runs by itself: page load checks (and starts) any install needed.
+// Page load checks what's missing (the user installs it with App Manager).
 const setup = setupWatch();
 const printers = printersView(() => {
   renderSummary();

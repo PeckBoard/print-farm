@@ -7,7 +7,7 @@
 // `*_settings_id`. So the GUI lists them and the CLI flattens them like any
 // other user preset (profiles.ts flattenProfile). System presets are read-only.
 
-import { sh, writeText } from "./storage";
+import { listPath, readPath, writePath, run, runOk } from "./host";
 import { ApiError, fieldError } from "./apierror";
 import { presetValue, PresetValue } from "./farmsettings";
 import {
@@ -132,31 +132,73 @@ export function presetVersion(app: string): string {
   return parts.slice(0, 4).join(".");
 }
 
-// ── host-backed ─────────────────────────────────────────────────────────────
+// ── host-backed ─────────────────────────────────────────────────────────────────────
 
-// $1 = a detected user root ("" = none yet). Prints the user-id dir to write
-// into: the most recently used one, else `<root>/default` (Orca's dir when no
-// account is signed in), created on demand.
-const USER_DIR = `
-r=$1
-[ -n "$r" ] || r="$HOME/.config/OrcaSlicer/user"
-if [ -d "$r" ]; then
-  d=$(ls -1td "$r"/*/ 2>/dev/null | head -n 1)
-  if [ -n "$d" ]; then echo "\${d%/}"; exit 0; fi
-fi
-mkdir -p "$r/default" && echo "$r/default"
-`;
+/// Orca's config dir: the plugin may write below it but cannot create it.
+const ORCA_CONFIG = "~/.config/OrcaSlicer";
+export const ORCA_CONFIG_MISSING =
+  "OrcaSlicer's config folder ~/.config/OrcaSlicer does not exist yet: run OrcaSlicer once " +
+  "(or install it with App Manager, catalog app `orca-slicer`) so it is created, then try again";
 
+/// Pick the user-id dir to write into from `<dir>/<id>/**.info` updated_time
+/// stamps (`grep -H -Z` output): the most recently updated one. Pure.
+export function newestUserId(grepOut: string, root: string): string {
+  let best = "";
+  let bestAt = -1;
+  for (const line of grepOut.split("\n")) {
+    const z = line.indexOf("\0");
+    if (z <= 0) continue;
+    const rel = line.slice(0, z).slice(root.length + 1);
+    const id = rel.split("/")[0];
+    const m = /updated_time\s*=\s*(\d+)/.exec(line.slice(z + 1));
+    if (!id || !m || !rel.includes("/")) continue;
+    const at = Number(m[1]);
+    if (at > bestAt) (best = id), (bestAt = at);
+  }
+  return best;
+}
+
+/// The user-id dir to write into: the most recently used one under a
+/// detected user root, else `<root>/default` (Orca's dir when no account is
+/// signed in; created with the first preset written into it).
 function userDir(): string {
-  const root = detectRoots().find((r) => r.kind === "user")?.path ?? "";
-  const dir = sh(USER_DIR, [root], 30).trim();
-  if (!dir.startsWith("/")) throw new Error("could not find or create OrcaSlicer's user preset directory");
-  if (!root) invalidateRoots();
-  return dir;
+  const root = detectRoots().find((r) => r.kind === "user")?.path;
+  if (!root) {
+    let base: string;
+    try {
+      base = listPath(ORCA_CONFIG).path;
+    } catch (_e) {
+      throw new ApiError(409, ORCA_CONFIG_MISSING);
+    }
+    invalidateRoots();
+    return `${base}/user/default`;
+  }
+  let ids: string[] = [];
+  try {
+    ids = listPath(root)
+      .entries.filter((e) => (e.kind === "dir" || e.kind === "symlink") && !e.name.startsWith("."))
+      .map((e) => e.name)
+      .sort();
+  } catch (_e) {
+    ids = [];
+  }
+  if (ids.length <= 1) return `${root}/${ids[0] ?? "default"}`;
+  let newest = "";
+  try {
+    newest = newestUserId(run("grep", ["-r", "-a", "-H", "-Z", "--include=*.info", "-e", "updated_time", "--", root], 30).stdout, root);
+  } catch (_e) {
+    newest = "";
+  }
+  const id = ids.includes(newest) ? newest : ids.includes("default") ? "default" : ids[0];
+  return `${root}/${id}`;
 }
 
 function orcaVersion(): string {
-  return presetVersion(sh('cat \"$HOME/.local/share/orca-slicer/VERSION\" 2>/dev/null; true', [], 15).split("\n")[0] ?? "");
+  try {
+    return presetVersion((readPath("~/.local/share/orca-slicer/VERSION").content ?? "").split("\n")[0] ?? "");
+  } catch (_e) {
+    return presetVersion("");
+  }
 }
 
 function userEntries(kind: ProfileKind): ProfileEntry[] {
@@ -221,15 +263,15 @@ function writePreset(kind: ProfileKind, name: string, inherits: string, ownIn: u
   const p = parentFor(kind, inherits, ownRaw as Record<string, unknown>);
   const own = normaliseOwn(p.own, p.flat);
   const dir = `${userDir()}/${KIND_DIR[kind]}`;
-  sh('mkdir -p -- "$1"', [dir]);
   const path = `${dir}/${name}.json`;
-  writeText(path, JSON.stringify(userPresetJson(kind, name, p.inherits, own, orcaVersion()), null, 4) + "\n");
-  writeText(`${dir}/${name}.info`, userPresetInfo(p.baseId, Date.now()));
+  const json = JSON.stringify(userPresetJson(kind, name, p.inherits, own, orcaVersion()), null, 4) + "\n";
+  writePath(path, { content: json }, { createDirs: true });
+  writePath(`${dir}/${name}.info`, { content: userPresetInfo(p.baseId, Date.now()) }, { createDirs: true });
   return path;
 }
 
 function removePreset(path: string): void {
-  sh('rm -f -- "$1" "${1%.json}.info"', [path]);
+  runOk("rm", ["-f", "--", path, `${path.replace(/\.json$/, "")}.info`], 30);
 }
 
 function exists(kind: ProfileKind, name: string): boolean {

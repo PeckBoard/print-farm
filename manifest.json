@@ -1,0 +1,1064 @@
+{
+  "id": "print-farm",
+  "name": "Print Farm",
+  "version": "1.0.0",
+  "description": "Print Farm: control a fleet of 3D printers — Klipper/Moonraker, OctoPrint, PrusaLink, and Bambu Lab (through the local print-bridge sidecar) — with live status, camera snapshots, pause/cancel, and uploads; slice STL/3MF/STEP models with the OrcaSlicer CLI using Orca's own printer/filament/process profiles. Agents can list printers, slice, and upload, but a print only STARTS after a human confirms it (an in-chat question or the Start button on the Print Farm page). Runs curl and orca-slicer inside Peckboard's sandbox and keeps files under ~/.local/share/peckboard-print-farm (create it once); install OrcaSlicer and print-bridge with App Manager.",
+  "concurrency": 4,
+  "deadline_secs": 600,
+  "capabilities": [
+    "store",
+    "settings",
+    "secrets",
+    "http",
+    "exec",
+    "exec-network",
+    "exec-home-read",
+    "paths",
+    "questions",
+    "user-authority"
+  ],
+  "hooks": [
+    "mcp.tool.invoke",
+    "http.request.before",
+    "http.request.authed",
+    "schedule.fire"
+  ],
+  "schedules": [
+    {
+      "name": "slice-jobs",
+      "every_secs": 5
+    }
+  ],
+  "settings": [
+    {
+      "id": "bridge_url",
+      "label": "print-bridge URL",
+      "type": "url",
+      "description": "Base URL of the local print-bridge sidecar that talks to Bambu Lab printers.",
+      "default": "http://127.0.0.1:7781"
+    },
+    {
+      "id": "bridge_token",
+      "label": "print-bridge token",
+      "type": "string",
+      "description": "Bearer token the print-bridge sidecar expects. Leave empty to use ~/.config/print-bridge/token (written by print-bridge's install).",
+      "secret": true
+    },
+    {
+      "id": "orca_path",
+      "label": "OrcaSlicer executable",
+      "type": "string",
+      "description": "Program name of the OrcaSlicer CLI on Peckboard's PATH (default orca-slicer, App Manager's wrapper). Print Farm may only run the programs its grant names, by name: an absolute path or another name is refused.",
+      "default": "orca-slicer"
+    },
+    {
+      "id": "orca_profiles_dir",
+      "label": "OrcaSlicer profile directories",
+      "type": "string",
+      "description": "Colon-separated vendor profile roots (dirs holding <Vendor>/machine, filament, process). Empty = auto-detect the bundled resources/profiles, ~/.config/OrcaSlicer/system and user presets. A directory outside Print Farm's granted paths is skipped.",
+      "placeholder": "auto-detect"
+    },
+    {
+      "id": "orca_headless",
+      "label": "Run OrcaSlicer under xvfb-run",
+      "type": "select",
+      "description": "Kept for compatibility. Inside Peckboard's sandbox OrcaSlicer runs without a display and xvfb-run cannot start (no writable /tmp), so only \"auto\" / \"never\" work; \"always\" makes a slice fail with that reason.",
+      "default": "auto",
+      "options": ["auto", "always", "never"]
+    },
+    {
+      "id": "storage_dir",
+      "label": "Storage directory",
+      "type": "string",
+      "description": "Where uploaded models and sliced files live. Empty = ~/.local/share/peckboard-print-farm, the directory Print Farm is granted (create it once). Another directory must lie inside a granted path.",
+      "placeholder": "~/.local/share/peckboard-print-farm"
+    }
+  ],
+  "secrets": ["bridge_token"],
+  "network": {
+    "hosts": ["127.0.0.1:7781", "*"],
+    "origin_settings": ["bridge_url"],
+    "loopback": true,
+    "lan": true
+  },
+  "exec": {
+    "programs": [
+      "curl",
+      "orca-slicer",
+      "unzip",
+      "grep",
+      "head",
+      "tail",
+      "dd",
+      "rm",
+      "cp",
+      "mv",
+      "python3",
+      "sleep"
+    ]
+  },
+  "paths": [
+    {
+      "prefix": "~/.local/share/peckboard-print-farm",
+      "mode": "read-write"
+    },
+    {
+      "prefix": "~/.config/print-bridge",
+      "mode": "read"
+    },
+    {
+      "prefix": "~/.local/share/orca-slicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "~/.config/OrcaSlicer",
+      "mode": "read-write"
+    },
+    {
+      "prefix": "~/Applications/squashfs-root",
+      "mode": "read"
+    },
+    {
+      "prefix": "/usr/share/OrcaSlicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "/usr/local/share/OrcaSlicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "/opt/OrcaSlicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "/opt/orca-slicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "/var/lib/flatpak/app/com.orcaslicer.OrcaSlicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "~/.local/share/flatpak/app/com.orcaslicer.OrcaSlicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "~/.var/app/com.orcaslicer.OrcaSlicer/config/OrcaSlicer",
+      "mode": "read-write"
+    },
+    {
+      "prefix": "/var/lib/flatpak/app/io.github.softfever.OrcaSlicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "~/.local/share/flatpak/app/io.github.softfever.OrcaSlicer",
+      "mode": "read"
+    },
+    {
+      "prefix": "~/.var/app/io.github.softfever.OrcaSlicer/config/OrcaSlicer",
+      "mode": "read-write"
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "printer_list",
+      "description": "List the registered 3D printers (id, name, type, host, default Orca profiles). Credentials are never returned.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_status",
+      "description": "Live status of one printer, or of every printer when `printer` is omitted: state (idle/printing/paused/finished/error/offline), progress 0..1, file, elapsed/eta seconds, layer, temperatures.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "profile_list",
+      "description": "Browse OrcaSlicer profiles. Without kind+vendor: the vendor list (plus 'User' for the user's own presets). With kind (printer|filament|process) and vendor: the selectable preset names, optionally filtered by a substring `query`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["printer", "filament", "process"]
+          },
+          "vendor": {
+            "type": "string",
+            "description": "Vendor name from the vendor list (e.g. BBL, Prusa, Creality, User)."
+          },
+          "query": {
+            "type": "string",
+            "description": "Case-insensitive substring filter on preset names."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "profile_get",
+      "description": "One OrcaSlicer preset: its own settings (`own`, Orca's on-disk shapes), every setting after its inherits chain (`resolved`), vendor, whether it is a User preset, and the file path.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["printer", "filament", "process"],
+            "description": "printer = Orca machine preset."
+          },
+          "name": {
+            "type": "string",
+            "description": "Preset name (see profile_list)."
+          }
+        },
+        "required": ["kind", "name"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "profile_save",
+      "description": "Create or update an OrcaSlicer User preset (system presets are read-only — save under a new name to duplicate one). New: name + inherits (the preset to start from) + own (the settings that differ, e.g. {\"textured_plate_temp\": \"60\", \"textured_plate_temp_initial_layer\": \"60\"}). Existing User preset: own REPLACES its stored overrides; new_name renames it. Written where the Orca GUI keeps user presets, so it shows up there too.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["printer", "filament", "process"],
+            "description": "printer = Orca machine preset."
+          },
+          "name": {
+            "type": "string"
+          },
+          "inherits": {
+            "type": "string",
+            "description": "Parent preset name (a system preset, or a User preset to copy)."
+          },
+          "own": {
+            "type": "object",
+            "description": "Orca setting name → value (string, number, boolean or list)."
+          },
+          "new_name": {
+            "type": "string",
+            "description": "Rename an existing User preset."
+          }
+        },
+        "required": ["kind", "name"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "profile_delete",
+      "description": "Delete an OrcaSlicer User preset (system presets can't be deleted).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["printer", "filament", "process"],
+            "description": "printer = Orca machine preset."
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": ["kind", "name"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "farm_settings_get",
+      "description": "Farm-wide defaults: plate_type (bed type every slice uses unless the printer or call overrides it), material, quality, brim, auto_arrange/auto_orient, bed_temp_override, confirm_before_start, and monitoring (snapshot interval, ignored HMS codes, auto-pause flag).",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "farm_settings_set",
+      "description": "Change farm-wide defaults (partial; same shape as farm_settings_get). Returns the new settings.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "settings": {
+            "type": "object",
+            "description": "Partial farm settings, e.g. {\"plate_type\": \"Textured PEI Plate\"}."
+          }
+        },
+        "required": ["settings"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_settings_set",
+      "description": "Per-printer slicing settings (partial): plate_type, printer_preset, process_preset, filament_preset, nozzle_mm (0.2/0.4/0.6/0.8). null clears a value (falls back to the farm setting / auto-detected preset). Returns the settings with the effective values.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "settings": {
+            "type": "object"
+          }
+        },
+        "required": ["printer", "settings"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "slice_model",
+      "description": "Slice a 3D model (STL/3MF/STEP/OBJ) with OrcaSlicer into G-code (or .gcode.3mf for Bambu printers). Give the model as `path` (relative to the project folder) or `file_id` (an uploaded file). Profiles are Orca preset names (see profile_list); omitted ones fall back to the defaults saved on `printer`. Every other value resolves call argument → printer settings → farm settings → preset: the plate type (always passed to Orca, so the filament's bed temperature for that plate applies), brim, bed temperature overrides, arrange/orient. Runs in the background — returns a job_id; poll slice_status. The result is a file_id usable with print_upload / print_start, with estimated print time and filament use.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Model path relative to the project folder."
+          },
+          "file_id": {
+            "type": "string",
+            "description": "Id of an already uploaded model file."
+          },
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list). Supplies default profiles, plate type and the output format."
+          },
+          "printer_profile": {
+            "type": "string",
+            "description": "Orca printer (machine) preset name."
+          },
+          "filament_profile": {
+            "type": "string",
+            "description": "Orca filament preset name."
+          },
+          "process_profile": {
+            "type": "string",
+            "description": "Orca process preset name."
+          },
+          "vendor": {
+            "type": "string",
+            "description": "Vendor to look the presets up under first (e.g. BBL)."
+          },
+          "bed_type": {
+            "type": "string",
+            "enum": [
+              "Cool Plate",
+              "Engineering Plate",
+              "High Temp Plate",
+              "Textured PEI Plate",
+              "Supertack Plate",
+              "Textured Cool Plate"
+            ],
+            "description": "Build plate (Orca curr_bed_type)."
+          },
+          "brim_width": {
+            "type": "number",
+            "description": "Brim width in mm (0 = no brim). Default: the farm brim setting."
+          },
+          "bed_temp": {
+            "type": "object",
+            "description": "Bed temperature °C override for the chosen plate. Default: the filament preset's.",
+            "properties": {
+              "first_layer": {
+                "type": "integer"
+              },
+              "other_layers": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "overrides": {
+            "type": "object",
+            "description": "Any Orca setting → value, e.g. {\"wall_loops\": \"3\"}."
+          },
+          "arrange": {
+            "type": "boolean",
+            "description": "Auto-arrange on the plate (default: farm auto_arrange)."
+          },
+          "orient": {
+            "type": "boolean",
+            "description": "Auto-orient the model (default: farm auto_orient)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "slice_status",
+      "description": "Poll a slice job from slice_model: status running/succeeded/failed, the result file_id and the estimate (print_time_s, filament_g, filament_mm, layers) when done, `effective` (bed type, bed/nozzle temperatures first/other layers, brim, presets — read back from the produced G-code), or the error and log tail.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string"
+          }
+        },
+        "required": ["job_id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "print_upload",
+      "description": "Upload a stored file (sliced G-code / .gcode.3mf, by file_id) to a printer WITHOUT starting it. Returns a print record.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "file_id": {
+            "type": "string"
+          }
+        },
+        "required": ["printer", "file_id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "print_start",
+      "description": "Request a print. Starting a print MOVES PHYSICAL HARDWARE, so it always needs explicit human confirmation: the first call (printer + file_id) uploads the file, queues the print as awaiting_confirmation and asks the user in this chat. Once the user has answered, call print_start again with print_id and confirmation_token — it starts only if the user chose 'Start print'. If the user can't be asked here, the print stays queued until they press Start on the Print Farm page.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "file_id": {
+            "type": "string"
+          },
+          "options": {
+            "type": "object",
+            "description": "Bambu only: {plate?: number, use_ams?: boolean, bed_leveling?: boolean}. When the printer reports its AMS/external spool, use_ams follows the spool choice (see spools).",
+            "properties": {
+              "plate": {
+                "type": "integer"
+              },
+              "use_ams": {
+                "type": "boolean"
+              },
+              "bed_leveling": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "spools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Bambu only, optional: the spool for each filament the plate uses, in filament order — \"ams:<slot>\" (global AMS tray, unit*4+tray, slot 0 = AMS 1 tray 1), \"external\" (external spool) or \"auto\". Omit to auto-match by filament type and colour (printer_status shows the loaded spools). The confirmation question tells the user which spools will be used."
+          },
+          "print_id": {
+            "type": "string",
+            "description": "Second call: the queued print's id."
+          },
+          "confirmation_token": {
+            "type": "string",
+            "description": "Second call: the token from the first call."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "print_control",
+      "description": "Pause or cancel the current print on a printer. (Resume moves the printer, so it is UI-only.)",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "action": {
+            "type": "string",
+            "enum": ["pause", "cancel"]
+          }
+        },
+        "required": ["printer", "action"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "print_snapshot",
+      "description": "Grab a live camera frame from a printer and show it to you as an image. Also saves it as a file (file_id); set include_data to also get it as base64 text. camera:false when the printer has no camera.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "include_data": {
+            "type": "boolean"
+          }
+        },
+        "required": ["printer"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_capabilities",
+      "description": "Which controls a printer supports: job pause/resume/stop and speed (levels 1-4 or percent), settable heaters with their max °C, motion, extrude, load/unload, fans, light, AMS, storage, G-code, camera, errors.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "required": ["printer"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_detail",
+      "description": "printer_status plus control-panel fields: speed_level/speed_percent, fan speeds (%), light, Wi-Fi signal, firmware, developer_mode (Bambu; false = the printer refuses LAN control), active errors, AMS trays.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "required": ["printer"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_errors",
+      "description": "Active printer errors (HMS codes with text when known and a wiki link) and the fix when the printer needs Developer Mode.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "required": ["printer"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_set_temperature",
+      "description": "Set a heater target in °C (0 = off). Limits come from printer_capabilities. Not available on PrusaLink printers (their API has no temperature control).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "heater": {
+            "type": "string",
+            "enum": ["nozzle", "bed", "chamber"]
+          },
+          "target": {
+            "type": "number"
+          }
+        },
+        "required": ["printer", "heater", "target"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_set_fan",
+      "description": "Set a fan's speed in percent (0-100). Available fans are in printer_capabilities.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "fan": {
+            "type": "string",
+            "enum": ["part", "aux", "chamber"]
+          },
+          "percent": {
+            "type": "number"
+          }
+        },
+        "required": ["printer", "fan", "percent"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_set_light",
+      "description": "Turn the chamber light on or off.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "on": {
+            "type": "boolean"
+          }
+        },
+        "required": ["printer", "on"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_set_speed",
+      "description": "Change the print speed: level 1-4 (silent/standard/sport/ludicrous, Bambu) or percent 10-300 (Klipper/OctoPrint).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "level": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          },
+          "percent": {
+            "type": "number"
+          }
+        },
+        "required": ["printer"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_move",
+      "description": "Home, jog (axis + distance mm, |distance| ≤ 100) or turn the motors off. MOVES HARDWARE: the first call asks the user; call again with action_id + confirmation_token after they answer. Refused while printing.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "action": {
+            "type": "string",
+            "enum": ["home", "jog", "motors_off"]
+          },
+          "axis": {
+            "type": "string",
+            "enum": ["x", "y", "z"]
+          },
+          "distance": {
+            "type": "number",
+            "description": "mm, negative moves the other way."
+          },
+          "action_id": {
+            "type": "string",
+            "description": "Second call: the pending action's id."
+          },
+          "confirmation_token": {
+            "type": "string",
+            "description": "Second call: the token from the first call."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_extrude",
+      "description": "Extrude or retract mm of filament (nozzle ≥ 170 °C), or load (slot = AMS tray 0-15 or \"external\") / unload filament. Needs the user's confirmation like printer_move. Refused while printing.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "action": {
+            "type": "string",
+            "enum": ["extrude", "retract", "load", "unload"]
+          },
+          "mm": {
+            "type": "number"
+          },
+          "slot": {
+            "type": "string",
+            "description": "AMS tray \"0\"-\"15\" (unit*4+tray), or \"external\"."
+          },
+          "action_id": {
+            "type": "string",
+            "description": "Second call: the pending action's id."
+          },
+          "confirmation_token": {
+            "type": "string",
+            "description": "Second call: the token from the first call."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_gcode",
+      "description": "Run one G-code line (≤ 256 chars). Needs the user's confirmation like printer_move. Refused while printing.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "line": {
+            "type": "string"
+          },
+          "action_id": {
+            "type": "string",
+            "description": "Second call: the pending action's id."
+          },
+          "confirmation_token": {
+            "type": "string",
+            "description": "Second call: the token from the first call."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_files",
+      "description": "List the files on a printer's own storage (name, size, mtime unix seconds).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "required": ["printer"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "printer_file_delete",
+      "description": "Delete a file from a printer's storage (name from printer_files). Needs the user's confirmation like printer_move.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          },
+          "name": {
+            "type": "string"
+          },
+          "action_id": {
+            "type": "string",
+            "description": "Second call: the pending action's id."
+          },
+          "confirmation_token": {
+            "type": "string",
+            "description": "Second call: the token from the first call."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "print_list",
+      "description": "Print records (uploaded / awaiting_confirmation / started / declined / failed, with errors), newest first.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "file_list",
+      "description": "Files in Print Farm storage (uploads, sliced output, snapshots) with ids for print_upload / print_start.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "file_delete",
+      "description": "Delete a file from Print Farm storage. Needs the user's confirmation: call again with action_id + confirmation_token.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "file_id": {
+            "type": "string"
+          },
+          "action_id": {
+            "type": "string",
+            "description": "Second call: the pending action's id."
+          },
+          "confirmation_token": {
+            "type": "string",
+            "description": "Second call: the token from the first call."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "camera_capture",
+      "description": "Take a camera still, keep it in the printer's capture gallery (Print Farm page) and show it to you as an image. Returns the capture id.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "required": ["printer"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "capture_list",
+      "description": "Kept camera captures (id, printer, taken_at UTC, size), newest first; printer filters. View one with capture_view.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "capture_view",
+      "description": "Look at a kept camera capture (capture_id from capture_list / camera_capture — includes stills the user took on the Print Farm page), an image file (file_id, e.g. from print_snapshot), or a printer's newest capture (printer). Returns the picture as an image.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "capture_id": {
+            "type": "string"
+          },
+          "file_id": {
+            "type": "string"
+          },
+          "printer": {
+            "type": "string",
+            "description": "Printer id or name (see printer_list)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "routes": {
+    "public": [
+      {
+        "method": "GET",
+        "path": "/plugin-api/v1/print-farm"
+      }
+    ],
+    "authed": [
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers"
+      },
+      {
+        "method": "PUT",
+        "path": "/api/plugin-ui/print-farm/printers/:id"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/plugin-ui/print-farm/printers/:id"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers/:id/test"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/setup"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/setup/:name/retry"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/status"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers/:id/status"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers/:id/capabilities"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers/:id/detail"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers/:id/control"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers/:id/snapshot"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers/:id/files"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/plugin-ui/print-farm/printers/:id/files"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers/:id/files/print"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers/:id/capture"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/captures"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/captures/:id"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/plugin-ui/print-farm/captures/:id"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/profiles"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/profiles/fields"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/profiles/:kind/:name"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/profiles"
+      },
+      {
+        "method": "PUT",
+        "path": "/api/plugin-ui/print-farm/profiles/:kind/:name"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/plugin-ui/print-farm/profiles/:kind/:name"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/farm-settings"
+      },
+      {
+        "method": "PUT",
+        "path": "/api/plugin-ui/print-farm/farm-settings"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers/:id/settings"
+      },
+      {
+        "method": "PUT",
+        "path": "/api/plugin-ui/print-farm/printers/:id/settings"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/files"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/uploads"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/uploads/:id/chunk"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/files/:id"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/plugin-ui/print-farm/files/:id"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/slice"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/slice"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/slice/:job"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/print"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/printers/:id/spools/:file"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/prints"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/prints/:id/start"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/prints/:id/dismiss"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/diagnostics"
+      }
+    ]
+  },
+  "ui": {
+    "items": [
+      {
+        "kind": "sidebar",
+        "id": "print-farm",
+        "label": "Print Farm",
+        "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"6 9 6 2 18 2 18 9\"/><path d=\"M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2\"/><rect x=\"6\" y=\"14\" width=\"12\" height=\"8\"/></svg>",
+        "path": "/plugin-api/v1/print-farm"
+      }
+    ]
+  }
+}

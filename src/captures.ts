@@ -1,10 +1,9 @@
 // Camera stills a user (or agent) chose to keep: JPEG/PNG files under the
-// storage dir's `captures/`, metadata in data_store ("captures"). The WASM
-// sandbox has no reliable clock, so `taken_at` comes from the host's `date`.
+// storage dir's `captures/`, metadata in data_store ("captures").
 
 import { storeGet, storePut, storeList, storeDelete } from "./host";
 import { nextSeq } from "./counter";
-import { storageDir, writeB64, readB64, removePath, sh, MAX_READ } from "./storage";
+import { storageDir, writeB64, readB64, removePath, MAX_READ } from "./storage";
 import { PrinterRecord, DriverError } from "./drivers/types";
 import { driverFor } from "./drivers";
 import { defaultTransport } from "./transport";
@@ -53,6 +52,10 @@ export function listCaptures(printer?: string): Capture[] {
     .filter((c) => c && c.id && (!printer || c.printer_id === printer))
     .sort((a, b) => Number(b.id.slice(1)) - Number(a.id.slice(1)));
 }
+/// `YYYY-MM-DDTHH:MM:SSZ` (UTC, whole seconds). Pure.
+export function isoSeconds(d: Date): string {
+  return d.toISOString().replace(/\.\d+Z$/, "Z");
+}
 
 /// Grab a frame from `p`'s camera and keep it. Returns it with its data.
 export function takeCapture(p: PrinterRecord): { capture: Capture; data_base64: string } {
@@ -62,7 +65,7 @@ export function takeCapture(p: PrinterRecord): { capture: Capture; data_base64: 
   const id = "c" + nextSeq("capture_seq");
   const path = `${storageDir()}/captures/${id}.${ext}`;
   const size = writeB64(path, snap.data_base64, true);
-  const taken_at = sh("date -u +%Y-%m-%dT%H:%M:%SZ").trim();
+  const taken_at = isoSeconds(new Date());
   const capture: Capture = { id, printer_id: p.id, taken_at, size, content_type: snap.content_type || "image/jpeg", path };
   storePut(CAPTURES, id, capture);
   return { capture, data_base64: snap.data_base64 };

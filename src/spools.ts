@@ -2,25 +2,28 @@
 // The matching itself is pure (ams.ts); this reads the file's filament list
 // and the printer's loaded spools and turns the result into start options.
 
-import { sh, FileRecord, putFile } from "./storage";
+import { FileRecord, putFile } from "./storage";
+import { run } from "./host";
 import { PrinterRecord, StartOptions } from "./drivers/types";
 import { driverFor } from "./drivers";
 import { defaultTransport } from "./transport";
 import { bridgeConfig } from "./config";
 import { parseSliceInfo, Filament, AmsState, SpoolMatch, autoMatch, explicitMatch, mappingFor, describeMatches, spoolLabel, EXTERNAL, amsRef } from "./ams";
 
-/// argv: <file.gcode.3mf>. Prints Metadata/slice_info.config (nothing when absent).
-export const READ_SLICE_INFO =
-  'if command -v unzip >/dev/null 2>&1; then unzip -p "$1" Metadata/slice_info.config 2>/dev/null; ' +
-  'elif command -v python3 >/dev/null 2>&1; then python3 -c ' +
-  '\'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); n="Metadata/slice_info.config"; ' +
-  'sys.stdout.write(z.read(n).decode("utf-8", "replace") if n in z.namelist() else "")\' "$1" 2>/dev/null; fi; true';
+export const SLICE_INFO = "Metadata/slice_info.config";
+
+/// Metadata/slice_info.config of a .gcode.3mf (`unzip -p`; "" when absent
+/// or unreadable: unzip exits 11 for a missing member).
+export function readSliceInfo(path: string): string {
+  const r = run("unzip", ["-p", path, SLICE_INFO], 60);
+  return r.exit_code === 0 ? r.stdout : "";
+}
 
 /// Filaments per plate from a .gcode.3mf's slice_info (empty when unreadable).
 export function readFilaments(path: string): Record<string, Filament[]> {
   const out: Record<string, Filament[]> = {};
   try {
-    for (const [plate, fil] of parseSliceInfo(sh(READ_SLICE_INFO, [path], 60))) {
+    for (const [plate, fil] of parseSliceInfo(readSliceInfo(path))) {
       if (fil.length) out[String(plate)] = fil;
     }
   } catch (_e) {

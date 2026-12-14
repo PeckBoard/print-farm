@@ -9,7 +9,7 @@
 // agent cannot forge it). Without a live session (or if the user prefers),
 // the queued print is started from the Print Farm page (a human click).
 
-import { storeGet, storePut, storeList } from "./host";
+import { storeGet, storePut, storeList, storePutIfAbsent, storeDelete } from "./host";
 import { nextSeq } from "./counter";
 import { requireFile, listFiles, FileRecord, FileKind } from "./storage";
 import { withSpools } from "./spools";
@@ -154,22 +154,36 @@ function markStarted(job: PrintJob): PrintJob {
 /// (a timeout, an unconfirmed answer) leaves the print queued with its
 /// confirmation token and `error` set, so the same confirmation can retry;
 /// a retry first checks whether the earlier attempt started it after all.
+///
+/// Up to four calls run at once (the page's Start and an agent's confirmed
+/// print_start can race): the start holds the lease `print_start_locks/<id>`
+/// and re-reads the print under it, so a print is sent to the printer once.
 export function startPrint(printer: PrinterRecord, job: PrintJob): PrintJob {
-  if (job.status === "started") throw new Error(`print ${job.id} was already started`);
-  if (job.status === "failed" || job.status === "declined") throw new Error(`print ${job.id} is ${job.status}; queue a new one`);
-  const d = driverFor(printer, defaultTransport, bridgeConfig());
-  if (job.start_error && alreadyRunning(d.status(), job.remote_name)) return markStarted(job);
-  try {
-    d.start(job.remote_name, job.options);
-  } catch (e) {
-    const msg = (e as Error).message;
-    putPrint({ ...job, error: msg, start_error: msg });
-    throw e;
+  if (!storePutIfAbsent(START_LEASE, job.id, Date.now(), START_LEASE_SECS)) {
+    throw new Error(`print ${job.id} is already being started by another request`);
   }
-  return markStarted(job);
+  try {
+    const cur = getPrint(job.id) ?? job;
+    if (cur.status === "started") throw new Error(`print ${cur.id} was already started`);
+    if (cur.status === "failed" || cur.status === "declined") throw new Error(`print ${cur.id} is ${cur.status}; queue a new one`);
+    const d = driverFor(printer, defaultTransport, bridgeConfig());
+    if (cur.start_error && alreadyRunning(d.status(), cur.remote_name)) return markStarted(cur);
+    try {
+      d.start(cur.remote_name, cur.options);
+    } catch (e) {
+      const msg = (e as Error).message;
+      putPrint({ ...cur, error: msg, start_error: msg });
+      throw e;
+    }
+    return markStarted(cur);
+  } finally {
+    storeDelete(START_LEASE, job.id);
+  }
 }
 
-/// The user chose not to start a queued print (page "Dismiss"). The file stays
+const START_LEASE = "print_start_locks";
+/// A start that outlives this (its call was killed) no longer blocks a retry.
+const START_LEASE_SECS = 120;
 /// on the printer; the record leaves the queue as `declined`.
 export function dismissPrint(job: PrintJob): PrintJob {
   if (job.status !== "uploaded" && job.status !== "awaiting_confirmation") {
