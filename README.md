@@ -37,31 +37,31 @@ offline with the address to add.
 
 ## Capabilities
 
-| Capability                | Why                                                                                                                                                                                                                    |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `http`                    | Printer and print-bridge JSON APIs: the origins listed in setting `printer_addresses` (`origin_list_settings`), the origin in setting `bridge_url`, and `127.0.0.1:7781` (print-bridge's default, used while `bridge_url` is unset); `lan` / `loopback` so listed printers on the LAN and the local bridge are reachable. No `*` |
-| `exec`                    | Programs by name only: `curl` (binary / multipart / self-signed TLS printer requests), `orca-slicer`, `unzip`, `grep`, `head`, `tail`, `dd`, `rm`, `cp`, `mv` (file work the path functions lack; `unzip` + `dd` also build the geometry-only copy of a project 3MF), `sleep` (PrusaLink start polling). No interpreter |
-| `exec-network`            | `curl` talks to printers. Peckboard cannot limit the network per program, so the plugin checks every curl target against the same printer addresses first and refuses any other (curl is never started)                |
-| `exec-real-home`          | App Manager's `orca-slicer` wrapper (older installs) runs `$HOME/.local/share/orca-slicer/AppRun`; with this `HOME` is the real home, while programs still read only the granted paths                                  |
-| `paths`                   | Storage `~/.local/share/peckboard-print-farm` (read-write), `~/.config/print-bridge` (token, read), OrcaSlicer's profile and user-preset directories                                                                     |
-| `store`                   | Printer registry, file + job metadata, profile index cache, leases                                                                                                                                                     |
-| `settings`, `secrets`     | The settings below; `bridge_token` is secret                                                                                                                                                                           |
-| `questions`               | Human confirmation before an agent-requested print starts                                                                                                                                                              |
-| `user-authority`          | The authenticated page API                                                                                                                                                                                             |
+| Capability            | Why                                                                                                                                                                                                                                                                                                                              |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `http`                | Printer and print-bridge JSON APIs: the origins listed in setting `printer_addresses` (`origin_list_settings`), the origin in setting `bridge_url`, and `127.0.0.1:7781` (print-bridge's default, used while `bridge_url` is unset); `lan` / `loopback` so listed printers on the LAN and the local bridge are reachable. No `*` |
+| `exec`                | Programs by name only: `curl` (binary / multipart / self-signed TLS printer requests), `orca-slicer`, `unzip`, `grep`, `head`, `tail`, `dd`, `rm`, `cp`, `mv` (file work the path functions lack; `unzip` + `dd` also build the geometry-only copy of a project 3MF), `sleep` (PrusaLink start polling). No interpreter          |
+| `exec-network`        | `curl` talks to printers, and only `curl` (`exec.network_programs`): `orca-slicer`, `unzip` and the other programs run with the network closed. The plugin also checks every curl target against the printer addresses first and refuses any other (curl is never started)                                                       |
+| `exec-real-home`      | App Manager's `orca-slicer` wrapper (older installs) runs `$HOME/.local/share/orca-slicer/AppRun`; with this `HOME` is the real home, while programs still read only the granted paths                                                                                                                                           |
+| `paths`               | Storage `~/.local/share/peckboard-print-farm` (read-write), `~/.config/print-bridge` (token, read), OrcaSlicer's profile and user-preset directories                                                                                                                                                                             |
+| `store`               | Printer registry, file + job metadata, profile index cache, leases                                                                                                                                                                                                                                                               |
+| `settings`, `secrets` | The settings below; `bridge_token` is secret                                                                                                                                                                                                                                                                                     |
+| `questions`           | Human confirmation before an agent-requested print starts                                                                                                                                                                                                                                                                        |
+| `user-authority`      | The authenticated page API                                                                                                                                                                                                                                                                                                       |
 
 Hook `schedule.fire` (schedule `slice-jobs`, every 5 s) runs queued slices.
 
 ## Settings
 
-| Key                 | Default                         | Notes                                                                 |
-| ------------------- | ------------------------------- | --------------------------------------------------------------------- |
-| `bridge_url`        | `http://127.0.0.1:7781`         | print-bridge sidecar; written only by an admin in Settings            |
-| `printer_addresses` | empty                           | list of `scheme://host[:port]`: the only printer / camera addresses Print Farm may contact (brokered HTTP and curl); written only by an admin in Settings |
-| `bridge_token`      | `~/.config/print-bridge/token`  | secret; sent as `Authorization: Bearer`. Empty (or not granted) = read `~/.config/print-bridge/token` (written by print-bridge's install; a custom `XDG_CONFIG_HOME` needs this setting); never logged or sent to the UI |
-| `orca_path`         | `orca-slicer`                   | must stay `orca-slicer`: the plugin runs programs only by granted name from Peckboard's PATH |
-| `orca_profiles_dir` | auto-detect                     | `:`-separated vendor roots (`<root>/<Vendor>/{machine,filament,process}`); only directories inside the granted paths are read |
-| `orca_headless`     | `auto`                          | kept for compatibility: OrcaSlicer slices without a display; xvfb-run cannot run in Peckboard's sandbox, so `always` fails a slice with that reason |
-| `storage_dir`       | `~/.local/share/peckboard-print-farm` | see [Storage](#storage)                                         |
+| Key                 | Default                               | Notes                                                                                                                                                                                                                    |
+| ------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `bridge_url`        | `http://127.0.0.1:7781`               | print-bridge sidecar; written only by an admin in Settings                                                                                                                                                               |
+| `printer_addresses` | empty                                 | list of `scheme://host[:port]`: the only printer / camera addresses Print Farm may contact (brokered HTTP and curl); written only by an admin in Settings                                                                |
+| `bridge_token`      | `~/.config/print-bridge/token`        | secret; sent as `Authorization: Bearer`. Empty (or not granted) = read `~/.config/print-bridge/token` (written by print-bridge's install; a custom `XDG_CONFIG_HOME` needs this setting); never logged or sent to the UI |
+| `orca_path`         | `orca-slicer`                         | must stay `orca-slicer`: the plugin runs programs only by granted name from Peckboard's PATH                                                                                                                             |
+| `orca_profiles_dir` | auto-detect                           | `:`-separated vendor roots (`<root>/<Vendor>/{machine,filament,process}`); only directories inside the granted paths are read                                                                                            |
+| `orca_headless`     | `auto`                                | kept for compatibility: OrcaSlicer slices without a display; xvfb-run cannot run in Peckboard's sandbox, so `always` fails a slice with that reason                                                                      |
+| `storage_dir`       | `~/.local/share/peckboard-print-farm` | see [Storage](#storage)                                                                                                                                                                                                  |
 
 ## Storage
 
@@ -104,56 +104,100 @@ type Status = {
   message: string | null;
 };
 type Printer = {
-  id; name; type: "moonraker" | "octoprint" | "prusalink" | "bambu"; host; port?; username?;
-  has_api_key: boolean; has_password: boolean; tls_insecure: boolean; storage?;
+  id;
+  name;
+  type: "moonraker" | "octoprint" | "prusalink" | "bambu";
+  host;
+  port?;
+  username?;
+  has_api_key: boolean;
+  has_password: boolean;
+  tls_insecure: boolean;
+  storage?;
   bambu?: { serial; model?; has_access_code: boolean };
-  orca_printer_profile?; orca_filament_profile?; orca_process_profile?;
+  orca_printer_profile?;
+  orca_filament_profile?;
+  orca_process_profile?;
 };
 type File = {
-  id; name; kind: "model" | "gcode" | "gcode.3mf" | "bgcode" | "image" | "other";
-  size: number; complete: boolean; source: "upload" | "slice" | "project" | "snapshot";
-  slice_job?; estimate?: Estimate; path; // path is server-side, informational
+  id;
+  name;
+  kind: "model" | "gcode" | "gcode.3mf" | "bgcode" | "image" | "other";
+  size: number;
+  complete: boolean;
+  source: "upload" | "slice" | "project" | "snapshot";
+  slice_job?;
+  estimate?: Estimate;
+  path; // path is server-side, informational
 };
-type Estimate = { print_time_s; filament_mm; filament_g; filament_cm3; filament_cost; layers }; // each number | null
+type Estimate = {
+  print_time_s;
+  filament_mm;
+  filament_g;
+  filament_cm3;
+  filament_cost;
+  layers;
+}; // each number | null
 type SliceJob = {
-  id; status: "running" | "succeeded" | "failed"; model_file_id; printer_id?;
-  profiles: { printer; filament; process; vendor? }; target: "gcode" | "gcode.3mf";
-  result_file_id?; estimate?; error?; log_tail?; pid; dir; command: string[];
+  id;
+  status: "running" | "succeeded" | "failed";
+  model_file_id;
+  printer_id?;
+  profiles: { printer; filament; process; vendor? };
+  target: "gcode" | "gcode.3mf";
+  result_file_id?;
+  estimate?;
+  error?;
+  log_tail?;
+  pid;
+  dir;
+  command: string[];
 };
 type Print = {
-  id; printer_id; file_id; remote_name; requested_by: "ui" | "agent"; options?; error?;
-  status: "uploaded" | "awaiting_confirmation" | "started" | "declined" | "failed";
+  id;
+  printer_id;
+  file_id;
+  remote_name;
+  requested_by: "ui" | "agent";
+  options?;
+  error?;
+  status:
+    | "uploaded"
+    | "awaiting_confirmation"
+    | "started"
+    | "declined"
+    | "failed";
 };
 ```
 
 ### Routes
 
-| Method + path                 | Request                                                                                                  | Response                                                       |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `GET printers`                | —                                                                                                        | `{printers: Printer[]}`                                        |
-| `POST printers`               | `{name?, type, host, port?, api_key?, username?, password?, tls_insecure?, storage?, bambu?: {serial, access_code, model?}, orca_*_profile?}` | `{printer, warning: string\|null}` (warning = bridge registration failed) |
-| `PUT printers/:id`            | same fields, partial. Secrets: omitted or `""` keeps, `null` clears                                      | `{printer, warning}`                                           |
-| `DELETE printers/:id`         | —                                                                                                        | `{removed}`                                                    |
-| `POST printers/:id/test`      | —                                                                                                        | `{ok, detail}`                                                 |
-| `GET status`                  | —                                                                                                        | `{printers: [{id, name, type, status: Status}]}`               |
-| `GET printers/:id/status`     | —                                                                                                        | `{id, status: Status}`                                         |
-| `POST printers/:id/control`   | `{action: "pause" \| "resume" \| "cancel"}`                                                              | `{ok, action}`                                                 |
-| `GET printers/:id/snapshot`   | —                                                                                                        | `{content_type, data_base64}`; 404 `{error:"no camera"}`       |
-| `GET profiles`                | no params                                                                                                | `{roots: [{kind, path}], vendors: string[]}` (`"User"` first when user presets exist) |
-| `GET profiles?kind=&vendor=`  | `kind` = printer\|filament\|process, `all=1` to include base (non-instantiable) presets, `refresh=1` to rescan | `{kind, vendor, profiles: [{name, vendor, inherits, instantiable, source}]}` |
-| `GET files`                   | —                                                                                                        | `{files: File[]}` (newest first)                               |
-| `POST uploads`                | `{name, data_base64?, done?}` — first chunk optional                                                     | `{file}`                                                       |
-| `POST uploads/:id/chunk`      | `{offset, data_base64, done?}` — `offset` must equal current `size` (else 400 `offset mismatch: expected N`) | `{file}`                                                     |
-| `GET files/:id?offset=&length=` | ranged read, `length` ≤ 786432                                                                         | `{file, offset, length, size, eof, data_base64}`               |
-| `DELETE files/:id`            | —                                                                                                        | `{removed}`                                                    |
-| `POST slice`                  | `{file_id, printer_id?, printer_profile?, filament_profile?, process_profile?, vendor?, target?, arrange?, orient?}` — missing profiles fall back to the printer's defaults | `{job: SliceJob}`                                              |
-| `GET slice`                   | —                                                                                                        | `{jobs: SliceJob[]}`                                           |
-| `GET slice/:job`              | polls the job (registers the result file when it finishes)                                               | `{job: SliceJob}`                                              |
-| `POST print`                  | `{printer_id, file_id, start: boolean, options?: {plate?, use_ams?, bed_leveling?}}` — uploads, and starts when `start` (a UI click is the human confirmation) | `{print: Print}` |
-| `GET prints`                  | —                                                                                                        | `{prints: Print[]}`                                            |
-| `POST prints/:id/start`       | start a queued / agent-requested print                                                                    | `{print: Print}`                                               |
-| `POST prints/:id/dismiss`     | drop a queued print without starting it (file stays on the printer)                                      | `{print: Print}` (status `declined`)                           |
-| `GET diagnostics` (`?bridge=1`) | —                                                                                                      | `{orca: {orca_path, orca_found, orca_resolved, orca_via: "path"\|null, orca_error, display: false, xvfb_run: null, headless_mode, curl_found}, bridge_url, bridge: {reachable, version?, token_source: "setting"\|"file"\|"none", error?} \| null, profile_roots}` — `bridge` probes `GET {bridge_url}/health` only when a Bambu printer exists or `?bridge=1`, else `null` |
+| Method + path                   | Request                                                                                                                                                                     | Response                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET printers`                  | —                                                                                                                                                                           | `{printers: Printer[]}`                                                                                                                                                                                                                                                                                                                                                     |
+| `POST printers`                 | `{name?, type, host, port?, api_key?, username?, password?, tls_insecure?, storage?, bambu?: {serial, access_code, model?}, orca_*_profile?}`                               | `{printer, warning: string\|null}` (warning = bridge registration failed)                                                                                                                                                                                                                                                                                                   |
+| `PUT printers/:id`              | same fields, partial. Secrets: omitted or `""` keeps, `null` clears                                                                                                         | `{printer, warning}`                                                                                                                                                                                                                                                                                                                                                        |
+| `DELETE printers/:id`           | —                                                                                                                                                                           | `{removed}`                                                                                                                                                                                                                                                                                                                                                                 |
+| `POST printers/:id/test`        | —                                                                                                                                                                           | `{ok, detail}`                                                                                                                                                                                                                                                                                                                                                              |
+| `GET status`                    | —                                                                                                                                                                           | `{printers: [{id, name, type, status: Status}]}`                                                                                                                                                                                                                                                                                                                            |
+| `GET printers/:id/status`       | —                                                                                                                                                                           | `{id, status: Status}`                                                                                                                                                                                                                                                                                                                                                      |
+| `POST printers/:id/control`     | `{action: "pause" \| "resume" \| "cancel"}`                                                                                                                                 | `{ok, action}`                                                                                                                                                                                                                                                                                                                                                              |
+| `GET printers/:id/snapshot`     | —                                                                                                                                                                           | `{content_type, data_base64}`; 404 `{error:"no camera"}`                                                                                                                                                                                                                                                                                                                    |
+| `GET profiles`                  | no params                                                                                                                                                                   | `{roots: [{kind, path}], vendors: string[]}` (`"User"` first when user presets exist)                                                                                                                                                                                                                                                                                       |
+| `GET profiles?kind=&vendor=`    | `kind` = printer\|filament\|process, `all=1` to include base (non-instantiable) presets, `refresh=1` to rescan                                                              | `{kind, vendor, profiles: [{name, vendor, inherits, instantiable, source}]}`                                                                                                                                                                                                                                                                                                |
+| `GET files`                     | —                                                                                                                                                                           | `{files: File[]}` (newest first)                                                                                                                                                                                                                                                                                                                                            |
+| `POST uploads`                  | `{name, data_base64?, done?}` — first chunk optional                                                                                                                        | `{file}`                                                                                                                                                                                                                                                                                                                                                                    |
+| `POST uploads/:id/chunk`        | `{offset, data_base64, done?}` — `offset` must equal current `size` (else 400 `offset mismatch: expected N`)                                                                | `{file}`                                                                                                                                                                                                                                                                                                                                                                    |
+| `GET files/:id?offset=&length=` | ranged read, `length` ≤ 786432                                                                                                                                              | `{file, offset, length, size, eof, data_base64}`                                                                                                                                                                                                                                                                                                                            |
+| `DELETE files/:id`              | —                                                                                                                                                                           | `{removed}`                                                                                                                                                                                                                                                                                                                                                                 |
+| `POST slice`                    | `{file_id, printer_id?, printer_profile?, filament_profile?, process_profile?, vendor?, target?, arrange?, orient?}` — missing profiles fall back to the printer's defaults | `{job: SliceJob}`                                                                                                                                                                                                                                                                                                                                                           |
+| `GET slice`                     | —                                                                                                                                                                           | `{jobs: SliceJob[]}`                                                                                                                                                                                                                                                                                                                                                        |
+| `GET slice/:job`                | polls the job (registers the result file when it finishes)                                                                                                                  | `{job: SliceJob}`                                                                                                                                                                                                                                                                                                                                                           |
+| `POST print`                    | `{printer_id, file_id, start: boolean, options?: {plate?, use_ams?, bed_leveling?}}` — uploads, and starts when `start` (a UI click is the human confirmation)              | `{print: Print}`                                                                                                                                                                                                                                                                                                                                                            |
+| `GET prints`                    | —                                                                                                                                                                           | `{prints: Print[]}`                                                                                                                                                                                                                                                                                                                                                         |
+| `POST prints/:id/start`         | start a queued / agent-requested print                                                                                                                                      | `{print: Print}`                                                                                                                                                                                                                                                                                                                                                            |
+| `POST prints/:id/dismiss`       | drop a queued print without starting it (file stays on the printer)                                                                                                         | `{print: Print}` (status `declined`)                                                                                                                                                                                                                                                                                                                                        |
+| `GET diagnostics` (`?bridge=1`) | —                                                                                                                                                                           | `{orca: {orca_path, orca_found, orca_resolved, orca_via: "path"\|null, orca_error, display: false, xvfb_run: null, headless_mode, curl_found}, bridge_url, bridge: {reachable, version?, token_source: "setting"\|"file"\|"none", error?} \| null, profile_roots}` — `bridge` probes `GET {bridge_url}/health` only when a Bambu printer exists or `?bridge=1`, else `null` |
 
 Upload flow: `POST uploads {name, data_base64: <first ≤1 MiB>}` → `file.id`,
 then `POST uploads/:id/chunk {offset: file.size, data_base64}` repeatedly, the
@@ -217,14 +261,12 @@ firmware). Print Farm reads the bridge token file when `bridge_token` is
 empty (re-read every ~30s).
 Manual check against a fake printer: `node test/fixtures/fake-moonraker.js
 Manual check against a fake printer: `node test/fixtures/fake-moonraker.js
-<port>` (serves a mid-print Moonraker + a JPEG webcam), `node
-test/fixtures/make-samples.js <dir>` (sample STL + G-code), then
-`node test/e2e/page-shots.mjs <base> <user> <pass> <out> <stl> <gcode>`
-against a scratch Peckboard with the plugin installed and granted and the
+<port>`(serves a mid-print Moonraker + a JPEG webcam),`node
+test/fixtures/make-samples.js <dir>`(sample STL + G-code), then`node test/e2e/page-shots.mjs <base> <user> <pass> <out> <stl> <gcode>`against a scratch Peckboard with the plugin installed and granted and the
 printer added — it drives the flows and writes light / dark / phone
-screenshots. Peckboard's plugin smoke scenario
-`scripts/plugin-smoke/print-farm.json` covers every capability against a fake
-bridge, a fake Moonraker and a fake `orca-slicer`.
+screenshots. Peckboard's plugin smoke scenario`scripts/plugin-smoke/print-farm.json`covers every capability against a fake
+bridge, a fake Moonraker and a fake`orca-slicer`.
+
 ## MCP Tools
 
 `printer_list`, `printer_status {printer?}`, `profile_list {kind?, vendor?, query?}`,
@@ -286,12 +328,12 @@ confirmation question.
 
 ## Drivers
 
-| Type        | Status                                              | Upload                                   | Start / control                                        | Snapshot |
-| ----------- | --------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------ | -------- |
-| `moonraker` | `/printer/objects/query?print_stats&virtual_sdcard&display_status&extruder&heater_bed` | `POST /server/files/upload` multipart (`root=gcodes`) | `/printer/print/start?filename=`, `pause`, `resume`, `cancel` | first enabled cam in `/server/webcams/list` |
-| `octoprint` | `/api/job` + `/api/printer` (409 → offline)          | `POST /api/files/local` multipart         | `POST /api/files/local/{name}` `{command:select, print:true}`; `POST /api/job` | `/api/settings` snapshot url (loopback host re-pointed at the printer) |
-| `prusalink` | `/api/v1/status` (+ `/api/v1/job`)                   | `PUT /api/v1/files/{storage}/{name}` raw  | `POST /api/v1/files/{storage}/{name}`; `PUT /api/v1/job/{id}/pause\|resume`; `DELETE /api/v1/job/{id}` | `/api/v1/cameras/snap` |
-| `bambu`     | print-bridge `GET /printers/{id}/status`              | `POST /printers/{id}/upload?name=` raw    | `/start {file, plate, use_ams, bed_leveling}`, `/pause`, `/resume`, `/stop` | `/printers/{id}/snapshot` |
+| Type        | Status                                                                                 | Upload                                                | Start / control                                                                                        | Snapshot                                                               |
+| ----------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| `moonraker` | `/printer/objects/query?print_stats&virtual_sdcard&display_status&extruder&heater_bed` | `POST /server/files/upload` multipart (`root=gcodes`) | `/printer/print/start?filename=`, `pause`, `resume`, `cancel`                                          | first enabled cam in `/server/webcams/list`                            |
+| `octoprint` | `/api/job` + `/api/printer` (409 → offline)                                            | `POST /api/files/local` multipart                     | `POST /api/files/local/{name}` `{command:select, print:true}`; `POST /api/job`                         | `/api/settings` snapshot url (loopback host re-pointed at the printer) |
+| `prusalink` | `/api/v1/status` (+ `/api/v1/job`)                                                     | `PUT /api/v1/files/{storage}/{name}` raw              | `POST /api/v1/files/{storage}/{name}`; `PUT /api/v1/job/{id}/pause\|resume`; `DELETE /api/v1/job/{id}` | `/api/v1/cameras/snap`                                                 |
+| `bambu`     | print-bridge `GET /printers/{id}/status`                                               | `POST /printers/{id}/upload?name=` raw                | `/start {file, plate, use_ams, bed_leveling}`, `/pause`, `/resume`, `/stop`                            | `/printers/{id}/snapshot`                                              |
 
 Auth: Moonraker/OctoPrint `X-Api-Key`; PrusaLink HTTP Digest (`username`
 default `maker` + `password`) or `X-Api-Key`; Bambu printers are registered
@@ -322,8 +364,8 @@ orca-slicer --arrange 1 [--orient 1] --slice 0 \
   (looked up by name in the chosen vendor, then the user presets, then
   `OrcaFilamentLibrary` for filaments, then a name search over every root).
 - Estimates come from the G-code comments (`total estimated time`, `estimated
-  printing time (normal mode)`, `filament used [mm]/[g]/[cm3]`, `total layers
-  count`), read with `head` / `tail`; the effective settings with `grep`; for
+printing time (normal mode)`, `filament used [mm]/[g]/[cm3]`, `total layers
+count`), read with `head` / `tail`; the effective settings with `grep`; for
   `.gcode.3mf` the embedded `Metadata/plate_1.gcode` is extracted with `unzip`.
 - Profile roots auto-detected among fixed install / flatpak paths,
   `~/.config/OrcaSlicer/system` (written on first GUI run), and user presets
@@ -331,6 +373,7 @@ orca-slicer --arrange 1 [--orient 1] --slice 0 \
   paths).
 - Headless hosts: the CLI slices without a display; xvfb-run cannot run in
   Peckboard's sandbox (no writable `/tmp`).
+
 ## Printer Controls
 
 Beyond start/pause/stop, each printer exposes what its driver supports
@@ -349,6 +392,7 @@ camera captures, and active errors. Full shapes: `CONTROL_CONTRACT.md`.
   Firmware with Authorization Control refuses unsigned LAN commands until
   the printer is in **LAN Only Mode with Developer Mode** — the refusal now
   shows as an error with that fix instead of a silent success.
+
 ## Known Limits and Caveats
 
 - **curl targets and credentials**: curl-path requests (multipart/file

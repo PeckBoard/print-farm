@@ -1,7 +1,7 @@
 {
   "id": "print-farm",
   "name": "Print Farm",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Print Farm: control a fleet of 3D printers — Klipper/Moonraker, OctoPrint, PrusaLink, and Bambu Lab (through the local print-bridge sidecar) — with live status, camera snapshots, pause/cancel, and uploads; slice STL/3MF/STEP models with the OrcaSlicer CLI using Orca's own printer/filament/process profiles. Agents can list printers, slice, and upload, but a print only STARTS after a human confirms it (an in-chat question or the Start button on the Print Farm page). Talks only to the printer addresses listed in Settings (and print-bridge); runs curl and orca-slicer inside Peckboard's sandbox and keeps files under ~/.local/share/peckboard-print-farm (create it once); install OrcaSlicer and print-bridge with App Manager.",
   "concurrency": 4,
   "deadline_secs": 600,
@@ -102,7 +102,8 @@
       "cp",
       "mv",
       "sleep"
-    ]
+    ],
+    "network_programs": ["curl"]
   },
   "paths": [
     {

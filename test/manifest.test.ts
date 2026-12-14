@@ -51,7 +51,10 @@ describe("manifest.json", () => {
     );
     expect(m.capabilities).not.toContain("exec.any");
     expect(m.capabilities).not.toContain("exec-home-read");
-    expect(m.exec.programs).toEqual(expect.arrayContaining(["curl", "orca-slicer", "unzip", "dd"]));
+    expect(m.exec.programs).not.toContain("python3");
+    // Only curl gets the network (exec-network); orca-slicer, unzip, dd, …
+    // run with it closed.
+    expect(m.exec.network_programs).toEqual(["curl"]);
     expect(m.exec.programs).not.toContain("sh");
     expect(m.exec.programs).not.toContain("python3");
     expect(m.paths).toContainEqual({ prefix: "~/.local/share/peckboard-print-farm", mode: "read-write" });
