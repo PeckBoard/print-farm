@@ -184,6 +184,8 @@ export function startPrint(printer: PrinterRecord, job: PrintJob): PrintJob {
 const START_LEASE = "print_start_locks";
 /// A start that outlives this (its call was killed) no longer blocks a retry.
 const START_LEASE_SECS = 120;
+
+/// The user chose not to start a queued print (page "Dismiss"). The file stays
 /// on the printer; the record leaves the queue as `declined`.
 export function dismissPrint(job: PrintJob): PrintJob {
   if (job.status !== "uploaded" && job.status !== "awaiting_confirmation") {
