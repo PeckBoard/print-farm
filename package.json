@@ -13,7 +13,7 @@
     "typecheck": "node scripts/bundle-page.mjs && tsc -p tsconfig.json && tsc -p ui/tsconfig.json"
   },
   "dependencies": {
-    "peckboard-plugin-sdk": "https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.4/peckboard-plugin-sdk.tgz"
+    "peckboard-plugin-sdk": "https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0/peckboard-plugin-sdk.tgz"
   },
   "devDependencies": {
     "@types/three": "^0.170.0",
