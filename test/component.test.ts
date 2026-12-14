@@ -75,22 +75,35 @@ describe("component entry", () => {
     expect(JSON.parse(v.payload.body).error).toMatch(/does not exist\. Create it once/);
   });
 
-  it("a program the grant does not name is refused (curl dropped)", () => {
+  const webcamHost = (programs?: string[], settings: Record<string, unknown> = {}) =>
     installRealHost({
       home: HOME,
-      programs: ["orca-slicer"],
-      settings: {},
+      programs,
+      settings,
       http: (req) =>
         req.url.includes("/server/webcams/list")
           ? { status: 200, body: JSON.stringify({ result: { webcams: [{ name: "c", enabled: true, snapshot_url: "http://127.0.0.1:9/snap" }] } }) }
           : { status: 404, body: "{}" },
     });
+
+  it("a program the grant does not name is refused (curl dropped)", () => {
+    webcamHost(["orca-slicer"], { printer_addresses: ["http://127.0.0.1:9"] });
     invalidateStorageDir();
     authed("POST", "printers", { name: "M", type: "moonraker", host: "127.0.0.1", port: 9 });
     const id = JSON.parse(authed("GET", "printers").payload.body).printers[0].id;
     const v = invoke("camera_capture", { printer: id });
     expect(v.verdict).toBe("allow");
     expect(JSON.stringify(v.payload)).toMatch(/program 'curl' is not granted/);
+  });
+
+  it("a camera outside the printer addresses is refused before curl runs", () => {
+    const h = webcamHost(undefined, { printer_addresses: ["http://192.168.1.50:7125"] });
+    invalidateStorageDir();
+    authed("POST", "printers", { name: "M", type: "moonraker", host: "127.0.0.1", port: 9 });
+    const id = JSON.parse(authed("GET", "printers").payload.body).printers[0].id;
+    const v = invoke("camera_capture", { printer: id });
+    expect(JSON.stringify(v.payload)).toMatch(/http:\/\/127\.0\.0\.1:9 is not one of Print Farm's printer addresses/);
+    expect(h.calls.some((c) => c.fn === "exec" && c.input.command === "curl")).toBe(false);
   });
 
   it("refuses an unknown tool", () => {

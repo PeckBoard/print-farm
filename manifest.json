@@ -1,8 +1,8 @@
 {
   "id": "print-farm",
   "name": "Print Farm",
-  "version": "1.0.0",
-  "description": "Print Farm: control a fleet of 3D printers — Klipper/Moonraker, OctoPrint, PrusaLink, and Bambu Lab (through the local print-bridge sidecar) — with live status, camera snapshots, pause/cancel, and uploads; slice STL/3MF/STEP models with the OrcaSlicer CLI using Orca's own printer/filament/process profiles. Agents can list printers, slice, and upload, but a print only STARTS after a human confirms it (an in-chat question or the Start button on the Print Farm page). Runs curl and orca-slicer inside Peckboard's sandbox and keeps files under ~/.local/share/peckboard-print-farm (create it once); install OrcaSlicer and print-bridge with App Manager.",
+  "version": "1.0.1",
+  "description": "Print Farm: control a fleet of 3D printers — Klipper/Moonraker, OctoPrint, PrusaLink, and Bambu Lab (through the local print-bridge sidecar) — with live status, camera snapshots, pause/cancel, and uploads; slice STL/3MF/STEP models with the OrcaSlicer CLI using Orca's own printer/filament/process profiles. Agents can list printers, slice, and upload, but a print only STARTS after a human confirms it (an in-chat question or the Start button on the Print Farm page). Talks only to the printer addresses listed in Settings (and print-bridge); runs curl and orca-slicer inside Peckboard's sandbox and keeps files under ~/.local/share/peckboard-print-farm (create it once); install OrcaSlicer and print-bridge with App Manager.",
   "concurrency": 4,
   "deadline_secs": 600,
   "capabilities": [
@@ -12,7 +12,7 @@
     "http",
     "exec",
     "exec-network",
-    "exec-home-read",
+    "exec-real-home",
     "paths",
     "questions",
     "user-authority"
@@ -36,6 +36,13 @@
       "type": "url",
       "description": "Base URL of the local print-bridge sidecar that talks to Bambu Lab printers.",
       "default": "http://127.0.0.1:7781"
+    },
+    {
+      "id": "printer_addresses",
+      "label": "Printer addresses",
+      "type": "string_list",
+      "description": "The web addresses Print Farm may contact, one per entry, as scheme://host[:port] (for example http://192.168.1.50:7125 for Moonraker, http://octopi.local for OctoPrint): every OctoPrint, Moonraker or PrusaLink printer you add, and a camera on another address. A printer or camera whose address is not listed here is refused. Bambu Lab printers go through print-bridge and need no entry.",
+      "placeholder": "http://192.168.1.50:7125"
     },
     {
       "id": "bridge_token",
@@ -76,8 +83,9 @@
   ],
   "secrets": ["bridge_token"],
   "network": {
-    "hosts": ["127.0.0.1:7781", "*"],
+    "hosts": ["127.0.0.1:7781"],
     "origin_settings": ["bridge_url"],
+    "origin_list_settings": ["printer_addresses"],
     "loopback": true,
     "lan": true
   },
@@ -93,7 +101,6 @@
       "rm",
       "cp",
       "mv",
-      "python3",
       "sleep"
     ]
   },

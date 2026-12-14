@@ -105,13 +105,31 @@ export function installRealHost(o: RealHostOptions): RealHost {
       if (!programs.has(v.command)) throw `denied: program '${v.command}' is not granted`;
       let exe = v.command;
       for (const d of o.binDirs ?? []) if (fs.existsSync(path.join(d, v.command))) exe = path.join(d, v.command);
-      const r = spawnSync(exe, v.args ?? [], {
+      // In-memory files, as Peckboard's exec writes them: 0600 in a private
+      // dir, `{{file:NAME}}` in an argument replaced by the path.
+      let filesDir: string | null = null;
+      let args: string[] = v.args ?? [];
+      if (v.files && typeof v.files === "object") {
+        filesDir = fs.mkdtempSync(path.join(cwd, ".files-"));
+        for (const [name, text] of Object.entries(v.files as Record<string, string>)) {
+          if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(name)) throw `invalid file name '${name}'`;
+          fs.writeFileSync(path.join(filesDir, name), String(text), { mode: 0o600 });
+        }
+        args = args.map((a) =>
+          a.replace(/\{\{file:([^}]*)\}\}/g, (_m, n) => {
+            if (!(n in v.files)) throw `argument references file '${n}', which the request does not carry`;
+            return path.join(filesDir!, n);
+          }),
+        );
+      }
+      const r = spawnSync(exe, args, {
         cwd,
         encoding: "utf8",
         timeout: (v.timeout_secs ?? 120) * 1000,
         maxBuffer: 8 << 20,
         env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: path.join(cwd, ".home"), LANG: "C.UTF-8" },
       });
+      if (filesDir) fs.rmSync(filesDir, { recursive: true, force: true });
       if (r.error && (r.error as any).code === "ENOENT") throw `program '${v.command}' was not found on PATH`;
       const timedOut = !!r.error && (r.error as any).code === "ETIMEDOUT";
       return JSON.stringify({

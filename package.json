@@ -1,6 +1,6 @@
 {
   "name": "peckboard-print-farm-plugin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Peckboard plugin (component SDK / TypeScript) — 3D printer farm control (Moonraker, OctoPrint, PrusaLink, Bambu via print-bridge) plus OrcaSlicer CLI slicing",
   "type": "module",

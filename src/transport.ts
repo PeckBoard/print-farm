@@ -4,14 +4,19 @@
 //             subprocess; used for plain JSON calls. Limits: string bodies
 //             only (request AND response, the response is lossy UTF-8),
 //             TLS always verified, no digest auth (we add Digest ourselves,
-//             see digest.ts), 5 MiB cap.
+//             see digest.ts), 5 MiB cap. Peckboard's guard checks the URL
+//             against the grant (printer addresses, print-bridge).
 //   * curl  — the `curl` program (capability `exec`, with `exec-network`).
 //             Used whenever the request needs something the host function
 //             can't do: a body streamed from a file on disk, multipart
 //             upload, a binary response (snapshots), or a self-signed TLS
 //             printer. curl writes the body to a file in the storage tmp
 //             dir (program output is lossy UTF-8), which is read back with
-//             the path functions and removed.
+//             the path functions and removed. The guard does not see curl's
+//             connections, so the plugin checks the target itself first
+//             (`curlTarget`: only the granted origins, rebuilt from the
+//             origin it matched) and passes headers, Digest credentials and
+//             text bodies in an in-memory config file (`-K`), never in argv.
 //
 // Drivers only see `Transport`; tests inject a fake.
 
@@ -19,6 +24,7 @@ import { httpRequest, run } from "./host";
 import { parseDigestChallenge, digestAuthorization } from "./digest";
 import { storageDir, readB64, removePath } from "./storage";
 import { base64ToUtf8 } from "./b64";
+import { curlTarget, grantedOrigins, originOf } from "./origins";
 
 export interface MultipartForm {
   /// Plain string fields (sent with curl --form-string: no @/< magic).
@@ -63,13 +69,31 @@ export function needsCurl(req: HttpReq): boolean {
   return !!(req.bodyFile || req.form || req.binaryResponse || req.insecure);
 }
 
-/// Build curl's argv (after `curl`) for a request. Pure — tested. Secrets
-/// (digest password, bearer/api-key headers) end up in argv; see README.
-export function curlArgs(req: HttpReq): string[] {
-  const a: string[] = ["-sS", "-X", req.method.toUpperCase(), "-m", String(req.timeoutSecs ?? 30)];
+/// curl config-file string: `"..."` with `\\` and `\"` escaped. Pure.
+export function curlQuote(v: string): string {
+  if (/[\r\n\0]/.test(v)) throw new Error("header or credential contains a line break");
+  return `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/// Build curl's argv (after `curl`) and its in-memory files for a request
+/// whose URL is already checked (`target`). Pure — tested. Headers, Digest
+/// credentials and a text body go into the files (config `cfg`, body
+/// `body`): argv carries no secret, so neither /proc nor the audit log can
+/// show one.
+export function curlArgs(req: HttpReq, target: string): { args: string[]; files: Record<string, string> } {
+  // -q first: never read a ~/.curlrc.
+  const a: string[] = ["-q", "-sS", "-X", req.method.toUpperCase(), "-m", String(req.timeoutSecs ?? 30)];
   if (req.insecure) a.push("-k");
-  for (const [k, v] of Object.entries(req.headers ?? {})) a.push("-H", `${k}: ${v}`);
-  if (req.digest) a.push("--digest", "-u", `${req.digest.user}:${req.digest.pass}`);
+  const cfg: string[] = [];
+  for (const [k, v] of Object.entries(req.headers ?? {})) {
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(k)) throw new Error(`invalid header name: ${k}`);
+    cfg.push(`header = ${curlQuote(`${k}: ${v}`)}`);
+  }
+  if (req.digest) {
+    cfg.push("digest");
+    cfg.push(`user = ${curlQuote(`${req.digest.user}:${req.digest.pass}`)}`);
+  }
+  const files: Record<string, string> = {};
   if (req.form) {
     for (const [k, v] of Object.entries(req.form.fields ?? {})) a.push("--form-string", `${k}=${v}`);
     if (req.form.file) {
@@ -79,10 +103,15 @@ export function curlArgs(req: HttpReq): string[] {
   } else if (req.bodyFile) {
     a.push("--data-binary", "@" + req.bodyFile);
   } else if (typeof req.body === "string") {
-    a.push("--data-raw", req.body);
+    files.body = req.body;
+    a.push("--data-binary", "@{{file:body}}");
   }
-  a.push("--url", req.url);
-  return a;
+  if (cfg.length) {
+    files.cfg = cfg.join("\n") + "\n";
+    a.push("-K", "{{file:cfg}}");
+  }
+  a.push("--url", target);
+  return { args: a, files };
 }
 
 /// curl's -F value syntax treats `;` and `"` specially; strip them.
@@ -113,9 +142,12 @@ function readAllB64(path: string): string {
 function curlRequest(req: HttpReq): HttpRes {
   const binary = !!req.binaryResponse;
   const timeout = Math.min((req.timeoutSecs ?? 30) + 15, 600);
+  // Refused here, before curl runs, unless the origin is granted.
+  const target = curlTarget(req.url, grantedOrigins());
+  const { args, files } = curlArgs(req, target);
   const out = `${storageDir()}/tmp/curl-${crypto.randomUUID()}`;
   try {
-    const r = run("curl", ["-o", out, "-w", "PFMETA %{http_code} %{content_type}", ...curlArgs(req)], timeout);
+    const r = run("curl", [...args.slice(0, 1), "-o", out, "-w", "PFMETA %{http_code} %{content_type}", ...args.slice(1)], timeout, files);
     if (r.timed_out) throw new Error(`request to ${redactUrl(req.url)} timed out`);
     if (r.exit_code !== 0) {
       const msg = (r.stderr || "").trim().split("\n").pop() || `curl exit ${r.exit_code}`;
@@ -143,14 +175,24 @@ function curlRequest(req: HttpReq): HttpRes {
 }
 
 function hostRequest(req: HttpReq): HttpRes {
-  const send = (extra: Record<string, string>) =>
-    httpRequest({
-      url: req.url,
-      method: req.method,
-      headers: { ...(req.headers ?? {}), ...extra },
-      body: req.body,
-      timeout_secs: req.timeoutSecs ?? 30,
-    });
+  const send = (extra: Record<string, string>) => {
+    try {
+      return httpRequest({
+        url: req.url,
+        method: req.method,
+        headers: { ...(req.headers ?? {}), ...extra },
+        body: req.body,
+        timeout_secs: req.timeoutSecs ?? 30,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const origin = originOf(req.url);
+      if (origin && /not in the network grant/.test(msg)) {
+        throw new Error(`${msg}. Add ${origin} in Settings → Plugins → Print Farm → Printer addresses`);
+      }
+      throw e;
+    }
+  };
   let r = send({});
   if (r.status === 401 && req.digest) {
     const ch = parseDigestChallenge(headerOf(r.headers, "www-authenticate"));

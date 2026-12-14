@@ -57,9 +57,14 @@ export interface ExecResult {
   message?: string;
 }
 
-export function run(program: string, args: string[], timeoutSecs?: number): ExecResult {
+/// `files`: in-memory files (name → text) Peckboard writes 0600 into the
+/// call's private temp dir; `{{file:NAME}}` in an argument becomes the path.
+/// Credentials go there, never in argv (which other programs can read from
+/// /proc and the audit log would otherwise count).
+export function run(program: string, args: string[], timeoutSecs?: number, files?: Record<string, string>): ExecResult {
   const input: any = { command: program, args };
   if (typeof timeoutSecs === "number") input.timeout_secs = timeoutSecs;
+  if (files && Object.keys(files).length) input.files = files;
   return hostCall("exec", input) as ExecResult;
 }
 

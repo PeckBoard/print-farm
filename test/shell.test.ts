@@ -4,7 +4,8 @@
 // node's fs / child_process with the manifest's programs and path prefixes
 // enforced. A fake `orca-slicer` writes Orca-style output.
 
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import { spawn, ChildProcess } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync, chmodSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { installRealHost, RealHost } from "./realHost";
@@ -187,16 +188,70 @@ describe("slice job", () => {
 });
 
 describe("curl transport", () => {
-  it("returns a binary body as base64 and surfaces curl failures", () => {
-    const p = join(ROOT, "blob.bin");
-    writeFileSync(p, Buffer.from([0xff, 0xd8, 0x00, 0x10, 0x80]));
-    const r = defaultTransport.request({ method: "GET", url: "file://" + p, binaryResponse: true });
+  // A real HTTP server in a child process (spawnSync would block one in this
+  // process): /blob answers binary bytes, /echo the request headers.
+  const SERVER = `const http = require("node:http");
+const s = http.createServer((q, r) => {
+  if (q.url === "/blob") { r.writeHead(200, { "content-type": "image/jpeg" }); r.end(Buffer.from([0xff, 0xd8, 0x00, 0x10, 0x80])); return; }
+  r.writeHead(200, { "content-type": "application/json" }); r.end(JSON.stringify(q.headers));
+});
+s.listen(0, "127.0.0.1", () => console.log(s.address().port));`;
+  let srv: ChildProcess;
+  let origin = "";
+
+  beforeAll(async () => {
+    srv = spawn(process.execPath, ["-e", SERVER], { stdio: ["ignore", "pipe", "inherit"] });
+    const port = await new Promise<number>((res) => srv.stdout!.once("data", (d) => res(Number(String(d).trim()))));
+    origin = `http://127.0.0.1:${port}`;
+  });
+  afterAll(() => {
+    srv?.kill();
+  });
+  afterEach(() => {
+    delete host.settings.printer_addresses;
+  });
+
+  it("returns a binary body as base64 from a listed printer address and surfaces curl failures", () => {
+    host.settings.printer_addresses = [origin, "http://127.0.0.1:1"];
+    const r = defaultTransport.request({ method: "GET", url: `${origin}/blob`, binaryResponse: true });
     expect(base64ToBytes(r.bodyBase64!)).toEqual([0xff, 0xd8, 0x00, 0x10, 0x80]);
     expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:1/x", binaryResponse: true, timeoutSecs: 3 })).toThrow(/failed/);
   });
 
+  it("sends headers and Digest credentials through the config file, not argv", () => {
+    host.settings.printer_addresses = [origin];
+    const before = host.calls.length;
+    const r = defaultTransport.request({ method: "GET", url: `${origin}/echo`, headers: { "X-Api-Key": "s3cret-key" }, digest: { user: "maker", pass: "pw-secret" }, binaryResponse: true });
+    const seen = JSON.parse(Buffer.from(r.bodyBase64!, "base64").toString("utf8"));
+    expect(seen["x-api-key"]).toBe("s3cret-key");
+    const exec = host.calls.slice(before).find((c) => c.fn === "exec" && c.input.command === "curl")!;
+    expect(exec.input.args[0]).toBe("-q");
+    expect(JSON.stringify(exec.input.args)).not.toMatch(/s3cret-key|pw-secret|maker/);
+    expect(exec.input.files.cfg).toContain('header = "X-Api-Key: s3cret-key"');
+    expect(exec.input.files.cfg).toContain('user = "maker:pw-secret"');
+  });
+
+  it("refuses an address that is not listed (or a file: URL) without running curl", () => {
+    host.settings.printer_addresses = ["http://192.168.1.50:7125"];
+    const before = host.calls.length;
+    expect(() => defaultTransport.request({ method: "GET", url: `${origin}/blob`, binaryResponse: true })).toThrow(/not one of Print Farm's printer addresses/);
+    expect(() => defaultTransport.request({ method: "GET", url: "file:///etc/passwd", binaryResponse: true })).toThrow(/not an http\(s\) URL/);
+    expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:3344/api/plugins", binaryResponse: true })).toThrow(/not one of/);
+    expect(host.calls.slice(before).some((c) => c.fn === "exec")).toBe(false);
+  });
+
+  it("allows the print-bridge origin without a listed address", () => {
+    host.settings.bridge_url = origin;
+    try {
+      const r = defaultTransport.request({ method: "GET", url: `${origin}/blob`, binaryResponse: true });
+      expect(r.status).toBe(200);
+    } finally {
+      delete host.settings.bridge_url;
+    }
+  });
+
   it("refuses a program the grant does not name", () => {
-    installRealHost({ home: HOME, binDirs: [BIN], programs: ["orca-slicer"] });
+    installRealHost({ home: HOME, binDirs: [BIN], programs: ["orca-slicer"], settings: { printer_addresses: ["http://127.0.0.1:1"] } });
     invalidateStorageDir();
     try {
       expect(() => defaultTransport.request({ method: "GET", url: "http://127.0.0.1:1/x", binaryResponse: true })).toThrow(/program 'curl' is not granted/);

@@ -43,17 +43,28 @@ describe("manifest.json", () => {
   });
 
   it("keeps the settings ids and states every grant it needs", () => {
-    expect(m.settings.map((s: any) => s.id)).toEqual(["bridge_url", "bridge_token", "orca_path", "orca_profiles_dir", "orca_headless", "storage_dir"]);
+    expect(m.settings.map((s: any) => s.id)).toEqual(["bridge_url", "printer_addresses", "bridge_token", "orca_path", "orca_profiles_dir", "orca_headless", "storage_dir"]);
+    expect(m.settings.find((s: any) => s.id === "printer_addresses")).toMatchObject({ type: "string_list" });
     expect(m.secrets).toEqual(["bridge_token"]);
     expect(m.capabilities).toEqual(
-      expect.arrayContaining(["store", "settings", "secrets", "http", "exec", "exec-network", "exec-home-read", "paths", "questions", "user-authority"]),
+      expect.arrayContaining(["store", "settings", "secrets", "http", "exec", "exec-network", "exec-real-home", "paths", "questions", "user-authority"]),
     );
     expect(m.capabilities).not.toContain("exec.any");
-    expect(m.exec.programs).toEqual(expect.arrayContaining(["curl", "orca-slicer"]));
+    expect(m.capabilities).not.toContain("exec-home-read");
+    expect(m.exec.programs).toEqual(expect.arrayContaining(["curl", "orca-slicer", "unzip", "dd"]));
     expect(m.exec.programs).not.toContain("sh");
+    expect(m.exec.programs).not.toContain("python3");
     expect(m.paths).toContainEqual({ prefix: "~/.local/share/peckboard-print-farm", mode: "read-write" });
     expect(m.paths).toContainEqual({ prefix: "~/.config/print-bridge", mode: "read" });
-    expect(m.network).toMatchObject({ origin_settings: ["bridge_url"], lan: true, loopback: true });
+    expect(m.paths).toContainEqual({ prefix: "~/.local/share/orca-slicer", mode: "read" });
+    // No `*`: printers come from the operator's list, the bridge from its setting / default.
+    expect(m.network).toEqual({
+      hosts: ["127.0.0.1:7781"],
+      origin_settings: ["bridge_url"],
+      origin_list_settings: ["printer_addresses"],
+      lan: true,
+      loopback: true,
+    });
     expect(m.hooks).toContain("schedule.fire");
     expect(m.schedules).toEqual([{ name: "slice-jobs", every_secs: 5 }]);
   });
